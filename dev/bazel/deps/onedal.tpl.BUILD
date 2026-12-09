@@ -12,12 +12,11 @@ cc_library(
 cc_library(
     name = "core_static",
     srcs = [
-        "lib/intel64/libonedal_core.a",
+        "lib/%{arch_dir}/libonedal_core.a",
     ],
     deps = [
         ":headers",
-        # TODO: Currently vml_ipp lib depends on TBB, but it shouldn't
-        #       Remove TBB from deps once problem with vml_ipp is resolved
+        # TODO: drop TBB once vml_ipp no longer depends on it.
         "@tbb//:tbb_binary",
         "@mkl//:mkl_static",
     ],
@@ -26,7 +25,7 @@ cc_library(
 cc_library(
     name = "thread_static",
     srcs = [
-        "lib/intel64/libonedal_thread.a",
+        "lib/%{arch_dir}/libonedal_thread.a",
     ],
     deps = [
         ":headers",
@@ -38,43 +37,42 @@ cc_library(
 cc_library(
     name = "onedal_static",
     srcs = [
-        "lib/intel64/libonedal.a",
-        "lib/intel64/libonedal_parameters.a",
-    ],
+        "lib/%{arch_dir}/libonedal.a",
+    ] + glob([
+        # Separate-layout packages only; when absent, the package is folded, not broken.
+        "lib/%{arch_dir}/libonedal_parameters.a",
+    ], allow_empty = True),
     deps = [
         ":headers",
     ],
 )
 
-cc_library(
-    name = "onedal_static_dpc",
-    srcs = [
-        "lib/intel64/libonedal_dpc.a",
-        "lib/intel64/libonedal_parameters_dpc.a",
-    ],
-    deps = [
-        ":headers",
-        "@mkl//:mkl_dpc",
-    ],
-)
+# Packaged oneDAL releases expose DPC libraries only in dynamic form, so no
+# static-DPC consumer target is declared here.
 
 cc_library(
     name = "core_dynamic",
     srcs = glob([
-        "lib/intel64/libonedal_core.so.%{version_binary_major}.%{version_binary_minor}",
+        "lib/%{arch_dir}/libonedal_core.so.%{version_binary_major}",
     ]),
     deps = [
         ":headers",
-        # TODO: Currently vml_ipp lib depends on TBB, but it shouldn't
-        #       Remove TBB from deps once problem with vml_ipp is resolved
+        # TODO: drop TBB once vml_ipp no longer depends on it.
         "@tbb//:tbb_binary",
     ],
+)
+
+filegroup(
+    name = "core_dynamic_runtime",
+    srcs = glob([
+        "lib/%{arch_dir}/libonedal_core.so*",
+    ], allow_empty = True),
 )
 
 cc_library(
     name = "thread_dynamic",
     srcs = glob([
-        "lib/intel64/libonedal_thread.so.%{version_binary_major}.%{version_binary_minor}",
+        "lib/%{arch_dir}/libonedal_thread.so.%{version_binary_major}",
     ]),
     deps = [
         ":headers",
@@ -83,29 +81,44 @@ cc_library(
     ],
 )
 
+filegroup(
+    name = "thread_dynamic_runtime",
+    srcs = glob([
+        "lib/%{arch_dir}/libonedal_thread.so*",
+    ], allow_empty = True),
+)
+
 cc_library(
     name = "onedal_dynamic",
     srcs = glob([
-        # Use exact versioned filenames to avoid linking the same .so multiple
-        # times when the release tree contains .so, .so.<major>, and
-        # .so.<major>.<minor> all pointing to the same library.
-        "lib/intel64/libonedal.so.%{version_binary_major}.%{version_binary_minor}",
-        "lib/intel64/libonedal_parameters.so.%{version_binary_major}.%{version_binary_minor}",
-    ]),
+        # Link through the SONAME symlinks. Bazel's _solib runfiles then expose
+        # names like libonedal.so.4, matching DT_NEEDED in test executables.
+        "lib/%{arch_dir}/libonedal.so.%{version_binary_major}",
+    ]) + glob([
+        # Separate-layout only; see `onedal_static` above.
+        "lib/%{arch_dir}/libonedal_parameters.so.%{version_binary_major}",
+    ], allow_empty = True),
     deps = [
         ":headers",
         "@mkl//:mkl_static",
     ],
 )
 
+filegroup(
+    name = "onedal_dynamic_runtime",
+    srcs = glob([
+        "lib/%{arch_dir}/libonedal.so*",
+        "lib/%{arch_dir}/libonedal_parameters.so*",
+    ], allow_empty = True),
+)
+
 cc_library(
     name = "onedal_dynamic_dpc",
     srcs = glob([
-        "lib/intel64/libonedal_dpc.so.%{version_binary_major}.%{version_binary_minor}",
-        # Use the exact fully-versioned filename to avoid duplicate link inputs
-        # from the .so/.so.<major> symlink chain in the release tree.
-        "lib/intel64/libonedal_parameters_dpc.so.%{version_binary_major}.%{version_binary_minor}",
-    ], allow_empty=True),
+        "lib/%{arch_dir}/libonedal_dpc.so.%{version_binary_major}",
+        # Separate-layout only; see `onedal_static` above.
+        "lib/%{arch_dir}/libonedal_parameters_dpc.so.%{version_binary_major}",
+    ], allow_empty = True),
     deps = [
         ":headers",
         "@mkl//:mkl_dpc",

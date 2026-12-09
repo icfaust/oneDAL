@@ -17,54 +17,48 @@
 load("@onedal//dev/bazel:repos.bzl", "repos")
 
 onedal_repo = repos.prebuilt_libs_repo_rule(
+    root_env_var = "DALROOT",
     includes = [
         "include",
     ],
     libs = [
         # Static
-        "lib/intel64/libonedal_core.a",
-        "lib/intel64/libonedal_thread.a",
-        "lib/intel64/libonedal.a",
-        "lib/intel64/libonedal_parameters.a",
+        "lib/%{arch_dir}/libonedal_core.a",
+        "lib/%{arch_dir}/libonedal_thread.a",
+        "lib/%{arch_dir}/libonedal.a",
 
         # Dynamic
-        "lib/intel64/libonedal_core.so",
-        "lib/intel64/libonedal_core.so.%{version_binary_major}",
-        "lib/intel64/libonedal_core.so.%{version_binary_major}.%{version_binary_minor}",
-        "lib/intel64/libonedal_thread.so",
-        "lib/intel64/libonedal_thread.so.%{version_binary_major}",
-        "lib/intel64/libonedal_thread.so.%{version_binary_major}.%{version_binary_minor}",
-        "lib/intel64/libonedal.so",
-        "lib/intel64/libonedal.so.%{version_binary_major}",
-        "lib/intel64/libonedal.so.%{version_binary_major}.%{version_binary_minor}",
-        "lib/intel64/libonedal_dpc.so",
-        "lib/intel64/libonedal_dpc.so.%{version_binary_major}",
-        "lib/intel64/libonedal_dpc.so.%{version_binary_major}.%{version_binary_minor}",
-        "lib/intel64/libonedal_parameters.so",
-        "lib/intel64/libonedal_parameters.so.%{version_binary_major}",
-        "lib/intel64/libonedal_parameters.so.%{version_binary_major}.%{version_binary_minor}",
-        "lib/intel64/libonedal_parameters_dpc.so",
-        "lib/intel64/libonedal_parameters_dpc.so.%{version_binary_major}",
-        "lib/intel64/libonedal_parameters_dpc.so.%{version_binary_major}.%{version_binary_minor}",
+        "lib/%{arch_dir}/libonedal_core.so",
+        "lib/%{arch_dir}/libonedal_core.so.%{version_binary_major}",
+        "lib/%{arch_dir}/libonedal_core.so.%{version_binary_major}.%{version_binary_minor}",
+        "lib/%{arch_dir}/libonedal_thread.so",
+        "lib/%{arch_dir}/libonedal_thread.so.%{version_binary_major}",
+        "lib/%{arch_dir}/libonedal_thread.so.%{version_binary_major}.%{version_binary_minor}",
+        "lib/%{arch_dir}/libonedal.so",
+        "lib/%{arch_dir}/libonedal.so.%{version_binary_major}",
+        "lib/%{arch_dir}/libonedal.so.%{version_binary_major}.%{version_binary_minor}",
     ],
+    # DPC libraries are absent from a `--release_dpc=false` tree, which CI tests against.
+    optional_libs = [
+        "lib/%{arch_dir}/libonedal_dpc.so",
+        "lib/%{arch_dir}/libonedal_dpc.so.%{version_binary_major}",
+        "lib/%{arch_dir}/libonedal_dpc.so.%{version_binary_major}.%{version_binary_minor}",
+        "lib/%{arch_dir}/libonedal_parameters.a",
+        "lib/%{arch_dir}/libonedal_parameters.so",
+        "lib/%{arch_dir}/libonedal_parameters.so.%{version_binary_major}",
+        "lib/%{arch_dir}/libonedal_parameters.so.%{version_binary_major}.%{version_binary_minor}",
+        "lib/%{arch_dir}/libonedal_parameters_dpc.so",
+        "lib/%{arch_dir}/libonedal_parameters_dpc.so.%{version_binary_major}",
+        "lib/%{arch_dir}/libonedal_parameters_dpc.so.%{version_binary_major}.%{version_binary_minor}",
+    ],
+    # Globbed to cover the `d`-suffixed debug-CRT libraries too; onedal_win.tpl.BUILD names
+    # each file, so a missing flavour still fails.
     win_libs = [
-        # Static libraries
-        "lib/intel64/onedal_core.lib",
-        "lib/intel64/onedal_thread.lib",
-        "lib/intel64/onedal.lib",
-        "lib/intel64/onedal_parameters.lib",
-
-        # Dynamic import libraries and oneAPI DLLs
-        "lib/intel64/onedal_core_dll.lib",
-        "lib/intel64/onedal_core_dll.%{version_binary_major}.lib",
-        "lib/intel64/onedal_dll.lib",
-        "lib/intel64/onedal_parameters_dll.lib",
-        "lib/intel64/onedal.%{version_binary_major}.dll",
-        "lib/intel64/onedal_parameters.%{version_binary_major}.dll",
+        # Static libraries and dynamic import libraries.
+        "lib/%{arch_dir}/onedal*.lib",
     ],
     win_bins = [
-        "redist/intel64/onedal_core.%{version_binary_major}.dll",
-        "redist/intel64/onedal_thread.%{version_binary_major}.dll",
+        "redist/%{arch_dir}/onedal*.dll",
     ],
     build_template = "@onedal//dev/bazel/deps:onedal.tpl.BUILD",
     win_build_template = "@onedal//dev/bazel/deps:onedal_win.tpl.BUILD",

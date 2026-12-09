@@ -67,16 +67,20 @@ md5sum.cmd.win = md5sum
 md5sum.cmd.mac = md5 -q
 
 # Enable compiler-provided defences as recommended by Intel Security Development Lifecycle document (SW.01)
-secure.opts.win = -GS
+secure.opts.win = $(if $(COMPILER_is_vc),-GS,) -guard:cf
 secure.opts.lnx = -Wformat -Wformat-security -fstack-protector-strong
-secure.opts.mac = -Wformat -Wformat-security -O2 -D_FORTIFY_SOURCE=2 -fstack-protector
+secure.opts.mac = -Wformat -Wformat-security -fstack-protector
 
 
-secure.opts.link.win = -DYNAMICBASE -NXCOMPAT
+secure.opts.link.win = -DYNAMICBASE -NXCOMPAT -GUARD:CF
 secure.opts.link.lnx = -z relro -z now -z noexecstack
 secure.opts.link.mac =
 
-RC.COMPILE = rc.exe $(RCOPT) -fo$@ $<
+# Alternate linker selection, shared by every compiler definition. The LINKER value
+# itself is validated per compiler, since the accepted set differs.
+linker.ld.flag := $(if $(LINKER),-fuse-ld=$(LINKER),)
+
+RC.COMPILE = $(if $(COMPILER_is_clang),llvm-rc,rc.exe) $(RCOPT) -fo$@ $<
 
 # Used as $(eval $(call set_c_compile,$(COMPILER),$(_OS),$(gcc_toolchain))
 C.COMPILE = $(if $(COMPILER.$(_OS).$(COMPILER)),$(COMPILER.$(_OS).$(COMPILER)),$(error COMPILER.$(_OS).$(COMPILER) must be defined)) \
@@ -114,7 +118,7 @@ link.static.lnx.cmdline = $(if $(AR_is_command_line),${AR},ar) rs $@ $(1:%_link.
 .addmod = $(if $(filter %.o,$1),addmod $(filter %.o,$1))
 .addlink = $(if $(filter %_link.txt,$1),addmod $(shell tr '\n' ', ' < $(filter %_link.txt,$1)))
 link.static.lnx.script = printf "create $@\n$(call .addlib,$1)\n$(call .addmod,$1)\n$(call .addlink,$1)\nsave\n" | $(if $(AR_is_command_line),${AR},ar) -M
-link.static.win = lib $(link.static.win.$(COMPILER)) -nologo -out:$@ $(1:%_link.txt=@%_link.txt)
+link.static.win = $(link.static.win.$(COMPILER)) -nologo -out:$@ $(1:%_link.txt=@%_link.txt)
 link.static.mac = libtool -V -static -o $@ $(1:%_link.txt=-filelist %_link.txt)
 
 # Link dynamic lib
@@ -122,7 +126,7 @@ LINK.DYNAMIC = $(mkdir)$(call rm,$@)$(link.dynamic.cmd)
 link.dynamic.cmd = $(call link.dynamic.$(_OS),$(secure.opts.link.$(_OS)) $(or $1,$(^.no-mkdeps)) $(LOPT))
 link.dynamic.lnx = $(if $(link.dynamic.lnx.$(COMPILER)),$(link.dynamic.lnx.$(COMPILER)),$(error link.dynamic.lnx.$(COMPILER) must be defined)) \
                    $(EXCLUDE_LIBS) -Wl,-soname,$(@F).$(MAJORBINARY) -shared $(-sGRP) $(patsubst %_link.txt,@%_link.txt,$(patsubst %_link.def,@%_link.def,$1)) $(-eGRP) -o $@
-link.dynamic.win = link $(link.dynamic.win.$(COMPILER)) -WX -nologo -map -dll $(-DEBL) \
+link.dynamic.win = $(link.dynamic.win.$(COMPILER)) -WX -nologo -map -dll $(-DEBL) \
                    $(patsubst %_link.txt,@%_link.txt,$(patsubst %.def,-DEF:%.def,$1)) -out:$@
 link.dynamic.mac = $(if $(link.dynamic.mac.$(COMPILER)),$(link.dynamic.mac.$(COMPILER)),$(error link.dynamic.mac.$(COMPILER) must be defined)) \
                    -undefined dynamic_lookup -dynamiclib -Wl,-flat_namespace -Wl,-install_name,@rpath/$(subst .dylib,.$(MAJORBINARY).dylib,$(@F)) \
@@ -156,9 +160,6 @@ info.building.%:; $(info ========= Building $(subst ., ,$*) =========)
 # symbols dump
 nm = $(if $(OS_is_win),dumpbin -symbols $@ | grep ' External ' | grep -v ' __ImageBase$$' | grep -v '(.string.)' ,nm $@ )
 
-# sed's -b option for binary files on win
-sed.-b = $(if $(OS_is_win),-b)
-
 # sed's -i option for inplace file changes
 sed.-i = $(sed.-i.$(_OS))
 sed.-i.mac = -i.bak
@@ -178,7 +179,7 @@ sed.eol.win = \r
 sed.eol.lnx =
 
 # sed's end of word
-sed.eow = $(sed.eol.$(_OS))
+sed.eow = $(sed.eow.$(_OS))
 # macOS default sed doesn't support it
 sed.eow.mac =
 sed.eow.win = \b

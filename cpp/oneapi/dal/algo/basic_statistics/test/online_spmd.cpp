@@ -64,22 +64,26 @@ public:
 
     void online_spmd_general_checks(const table &data,
                                     const table &weights,
-                                    bs::result_option_id compute_mode) {
+                                    bs::result_option_id compute_mode,
+                                    double tol = 1e-2) {
         CAPTURE(static_cast<std::uint64_t>(compute_mode));
 
         const auto use_weights = weights.has_data();
         const auto bs_desc = base_t::get_descriptor(compute_mode);
         std::vector<partial_result_t> partial_results;
 
-        auto input_table = base_t::template split_table_by_rows<double>(data, rank_count_);
+        auto input_table = te::split_table_by_rows<float_t>(this->get_policy(), data, rank_count_);
         if (use_weights) {
-            auto input_weights = base_t::template split_table_by_rows<double>(weights, rank_count_);
+            auto input_weights =
+                te::split_table_by_rows<float_t>(this->get_policy(), weights, rank_count_);
             for (int64_t i = 0; i < rank_count_; i++) {
                 dal::basic_statistics::partial_compute_result<> partial_result;
-                auto input_table_blocks =
-                    base_t::template split_table_by_rows<double>(input_table[i], blocks_count_);
-                auto input_weights_blocks =
-                    base_t::template split_table_by_rows<double>(input_weights[i], blocks_count_);
+                auto input_table_blocks = te::split_table_by_rows<float_t>(this->get_policy(),
+                                                                           input_table[i],
+                                                                           blocks_count_);
+                auto input_weights_blocks = te::split_table_by_rows<float_t>(this->get_policy(),
+                                                                             input_weights[i],
+                                                                             blocks_count_);
                 for (int64_t j = 0; j < blocks_count_; j++) {
                     partial_result = this->partial_compute(bs_desc,
                                                            partial_result,
@@ -89,15 +93,16 @@ public:
                 partial_results.push_back(partial_result);
             }
             auto compute_result = this->finalize_compute_override(bs_desc, partial_results);
-            base_t::check_compute_result(compute_mode, data, weights, compute_result);
+            base_t::check_compute_result(compute_mode, data, weights, compute_result, tol);
             compute_result = this->finalize_compute_override(bs_desc, partial_results);
-            base_t::check_compute_result(compute_mode, data, weights, compute_result);
+            base_t::check_compute_result(compute_mode, data, weights, compute_result, tol);
         }
         else {
             for (int64_t i = 0; i < rank_count_; i++) {
                 dal::basic_statistics::partial_compute_result<> partial_result;
-                auto input_table_blocks =
-                    base_t::template split_table_by_rows<double>(input_table[i], blocks_count_);
+                auto input_table_blocks = te::split_table_by_rows<float_t>(this->get_policy(),
+                                                                           input_table[i],
+                                                                           blocks_count_);
                 for (int64_t j = 0; j < blocks_count_; j++) {
                     partial_result =
                         this->partial_compute(bs_desc, partial_result, input_table_blocks[j]);
@@ -105,9 +110,9 @@ public:
                 partial_results.push_back(partial_result);
             }
             auto compute_result = this->finalize_compute_override(bs_desc, partial_results);
-            base_t::check_compute_result(compute_mode, data, table{}, compute_result);
+            base_t::check_compute_result(compute_mode, data, table{}, compute_result, tol);
             compute_result = this->finalize_compute_override(bs_desc, partial_results);
-            base_t::check_compute_result(compute_mode, data, table{}, compute_result);
+            base_t::check_compute_result(compute_mode, data, table{}, compute_result, tol);
         }
     }
 
@@ -158,6 +163,32 @@ TEMPLATE_LIST_TEST_M(basic_statistics_online_spmd_test,
     else {
         this->online_spmd_general_checks(data_, table{}, compute_mode);
     }
+}
+
+TEMPLATE_LIST_TEST_M(basic_statistics_online_spmd_test,
+                     "basic_statistics online spmd merge with a large offset",
+                     "[basic_statistics][integration][spmd]",
+                     basic_statistics_types) {
+    SKIP_IF(this->get_policy().is_cpu());
+    SKIP_IF(this->not_float64_friendly());
+    using float_t = std::tuple_element_t<0, TestType>;
+    SKIP_IF((!std::is_same_v<float_t, double>));
+    this->set_rank_count(GENERATE(2, 4));
+    this->set_blocks_count(3);
+    // The offset is added in double, and the second half is shifted so the ranks have
+    // different means to merge around.
+    constexpr std::int64_t row_count = 4000;
+    const te::dataframe df =
+        te::dataframe_builder{ row_count, 1 }.fill_uniform(-1, 1, 7777).build();
+    std::vector<float_t> column(df.get_array().get_data(), df.get_array().get_data() + row_count);
+    for (std::int64_t i = 0; i < row_count; ++i) {
+        column[i] += float_t(i < row_count / 2 ? 1e8 : 1e8 + 0.5);
+    }
+    const auto mode = result_options::sum_squares_centered | result_options::variance;
+    this->online_spmd_general_checks(homogen_table::wrap(column.data(), row_count, 1),
+                                     table{},
+                                     mode,
+                                     1e-6);
 }
 
 } // namespace oneapi::dal::basic_statistics::test

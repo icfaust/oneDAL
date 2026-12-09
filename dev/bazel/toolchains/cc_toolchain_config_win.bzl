@@ -14,135 +14,47 @@
 # limitations under the License.
 #===============================================================================
 
-# Custom cc_toolchain_config for Intel oneAPI icx on Windows.
-#
-# icx.exe runs in its native clang-cl driver mode (MSVC-compatible syntax),
-# matching dev/make/compiler_definitions/icx.mkl.32e.mk. All flags below use
-# MSVC-style spellings (`/I`, `/imsvc`, `/Fo`, `/Qstd:c++17`, `-MD`, …) so
-# icx accepts them without a driver-mode flip. The major differences vs.
-# cc_toolchain_config_lnx.bzl:
-#
-#   * Flags use `/FLAG`/`-FLAG` clang-cl syntax, not gcc-style.
-#   * .obj / .lib / .dll output extensions (set via artifact_name_pattern).
-#   * No -fPIC — Windows is always position-independent.
-#   * Static archives produced via `lib.exe` (or equivalent), not `ar`.
-#   * Link driven through icx with `-link` forwarding to lld-link.exe.
+# Toolchain config for clang-cl on Windows (icx and LLVM clang-cl), in clang-cl flag spellings.
+# Arch-independent: the linker and archiver take the machine type from the objects.
 
+load("@onedal//dev/bazel/config:config.bzl", "ConfigFlagInfo")
+load(
+    "@onedal//dev/bazel/toolchains:cc_toolchain_config_common.bzl",
+    "COMMON_ATTRS",
+    "all_compile_actions",
+    "all_link_actions",
+    "common",
+    "dynamic_library_link_actions",
+    "lto_index_actions",
+)
 load("@rules_cc//cc:action_names.bzl", "ACTION_NAMES")
-
-load("@rules_cc//cc:cc_toolchain_config_lib.bzl",
+load(
+    "@rules_cc//cc:cc_toolchain_config_lib.bzl",
+    "action_config",
+    "artifact_name_pattern",
+    "env_entry",
+    "env_set",
     "feature",
     "flag_group",
     "flag_set",
-    "env_entry",
-    "env_set",
-    "tool_path",
     "variable_with_value",
     "with_feature_set",
-    "action_config",
-    "tool",
-    "artifact_name_pattern",
 )
-load("@rules_cc//cc/common:cc_common.bzl", "cc_common")
 load("@rules_cc//cc/toolchains:cc_toolchain_config_info.bzl", "CcToolchainConfigInfo")
 
-all_compile_actions = [
-    ACTION_NAMES.c_compile,
-    ACTION_NAMES.cpp_compile,
-    ACTION_NAMES.linkstamp_compile,
-    ACTION_NAMES.assemble,
-    ACTION_NAMES.preprocess_assemble,
-    ACTION_NAMES.cpp_header_parsing,
-    ACTION_NAMES.cpp_module_compile,
-    ACTION_NAMES.cpp_module_codegen,
-    ACTION_NAMES.clif_match,
-    ACTION_NAMES.lto_backend,
-]
-
-all_cpp_compile_actions = [
-    ACTION_NAMES.cpp_compile,
-    ACTION_NAMES.linkstamp_compile,
-    ACTION_NAMES.cpp_header_parsing,
-    ACTION_NAMES.cpp_module_compile,
-    ACTION_NAMES.cpp_module_codegen,
-    ACTION_NAMES.clif_match,
-]
-
-preprocessor_compile_actions = [
-    ACTION_NAMES.c_compile,
-    ACTION_NAMES.cpp_compile,
-    ACTION_NAMES.linkstamp_compile,
-    ACTION_NAMES.preprocess_assemble,
-    ACTION_NAMES.cpp_header_parsing,
-    ACTION_NAMES.cpp_module_compile,
-    ACTION_NAMES.clif_match,
-]
-
-all_link_actions = [
-    ACTION_NAMES.cpp_link_executable,
-    ACTION_NAMES.cpp_link_dynamic_library,
-    ACTION_NAMES.cpp_link_nodeps_dynamic_library,
-]
-
-lto_index_actions = [
-    ACTION_NAMES.lto_index_for_executable,
-    ACTION_NAMES.lto_index_for_dynamic_library,
-    ACTION_NAMES.lto_index_for_nodeps_dynamic_library,
-]
-
 def _impl(ctx):
-    cc_tool = tool(
-        path = ctx.attr.cc_path,
-        with_features = [with_feature_set(not_features = ["dpc++"])],
-    )
-    dpcc_tool = tool(
-        path = ctx.attr.dpcc_path,
-        with_features = [with_feature_set(features = ["dpc++"])],
-    )
-    cc_link_tool = tool(
-        path = ctx.attr.cc_link_path,
-        with_features = [with_feature_set(not_features = ["dpc++"])],
-    )
-    dpcc_link_tool = tool(
-        path = ctx.attr.dpcc_link_path,
-        with_features = [with_feature_set(features = ["dpc++"])],
-    )
+    compiler_tools = common.compiler_tools(ctx.attr.cc_path, ctx.attr.dpcc_path)
+    linker_tools = common.compiler_tools(ctx.attr.cc_link_path, ctx.attr.dpcc_link_path)
 
     # --- action configs -----------------------------------------------------
 
-    common_compile_implies = [
+    compile_actions = common.compile_action_configs(compiler_tools, [
         "default_compile_flags",
         "user_compile_flags",
         "unfiltered_compile_flags",
         "compiler_input_flags",
         "compiler_output_flags",
-    ]
-
-    assemble_action = action_config(
-        action_name = ACTION_NAMES.assemble,
-        implies = common_compile_implies,
-        tools = [cc_tool, dpcc_tool],
-    )
-    preprocess_assemble_action = action_config(
-        action_name = ACTION_NAMES.preprocess_assemble,
-        implies = common_compile_implies,
-        tools = [cc_tool, dpcc_tool],
-    )
-    c_compile_action = action_config(
-        action_name = ACTION_NAMES.c_compile,
-        implies = common_compile_implies,
-        tools = [cc_tool, dpcc_tool],
-    )
-    cpp_compile_action = action_config(
-        action_name = ACTION_NAMES.cpp_compile,
-        implies = common_compile_implies,
-        tools = [cc_tool, dpcc_tool],
-    )
-    cpp_header_parsing_action = action_config(
-        action_name = ACTION_NAMES.cpp_header_parsing,
-        implies = common_compile_implies,
-        tools = [cc_tool, dpcc_tool],
-    )
+    ])
 
     common_link_implies = [
         "default_link_flags",
@@ -156,30 +68,21 @@ def _impl(ctx):
     cpp_link_executable_action = action_config(
         action_name = ACTION_NAMES.cpp_link_executable,
         implies = common_link_implies + ["default_dynamic_libraries"],
-        tools = [cc_link_tool, dpcc_link_tool],
+        tools = linker_tools,
     )
     cpp_link_nodeps_dynamic_library_action = action_config(
         action_name = ACTION_NAMES.cpp_link_nodeps_dynamic_library,
         implies = common_link_implies + ["shared_flag"],
-        tools = [cc_link_tool, dpcc_link_tool],
+        tools = linker_tools,
     )
     cpp_link_dynamic_library_action = action_config(
         action_name = ACTION_NAMES.cpp_link_dynamic_library,
         implies = common_link_implies + ["shared_flag", "default_dynamic_libraries"],
-        tools = [cc_link_tool, dpcc_link_tool],
+        tools = linker_tools,
     )
-    cpp_link_static_library_action = action_config(
-        action_name = ACTION_NAMES.cpp_link_static_library,
-        implies = ["archiver_flags", "linker_param_file"],
-        tools = [tool(path = ctx.attr.ar_path)],
-    )
+    cpp_link_static_library_action = common.cpp_link_static_library_action(ctx.attr.ar_path)
 
-    action_configs = [
-        assemble_action,
-        preprocess_assemble_action,
-        c_compile_action,
-        cpp_compile_action,
-        cpp_header_parsing_action,
+    action_configs = compile_actions + [
         cpp_link_executable_action,
         cpp_link_nodeps_dynamic_library_action,
         cpp_link_dynamic_library_action,
@@ -188,29 +91,109 @@ def _impl(ctx):
 
     # --- features -----------------------------------------------------------
 
-    dpc_feature = feature(name = "dpc++")
-    cxx11_feature = feature(name = "c++11")
-    cxx14_feature = feature(name = "c++14")
-    cxx17_feature = feature(name = "c++17")
-    pedantic_feature = feature(name = "pedantic")
-    dbg_feature = feature(name = "dbg")
-    opt_feature = feature(name = "opt")
-    # Windows PE/COFF objects have no PIC/non-PIC distinction, so we do not
-    # register a `supports_pic` feature. Matches rules_cc's MSVC auto-config
-    # and keeps `cc_common.compile` from emitting both variants (which the
-    # cc_module rule in dev/bazel/cc.bzl explicitly rejects).
-    supports_dynamic_linker_feature = feature(
-        name = "supports_dynamic_linker", enabled = True,
+    # Debug CRT (Make MSVC_RUNTIME_VERSION=debug), separate from `dbg` as it renames the libraries.
+    # It follows @config//:msvc_runtime, as do the library names and the dependency selects.
+    msvc_runtime_debug_feature = feature(
+        name = "msvc_runtime_debug",
+        enabled = ctx.attr._msvc_runtime[ConfigFlagInfo].flag == "debug",
     )
-    do_not_link_dynamic_dependencies_feature = feature(
-        name = "do_not_link_dynamic_dependencies", enabled = False,
-    )
-    no_legacy_features_feature = feature(name = "no_legacy_features", enabled = True)
 
-    # Inject Windows shell env vars into every compile and link action so
-    # icx (via `INCLUDE`) and lld-link (via `LIB`) find MSVC, Windows SDK,
-    # and oneAPI headers/libs without relying on the user's inherited
-    # shell — the Makefile relies on these same vars set by setvars.bat.
+    # Without Make's `-Zl` the objects keep their /defaultlib directives, so -MD/-MDd alone picks
+    # the CRT and the CRT import libraries need not be listed.
+    runtime_library_feature = feature(
+        name = "runtime_library",
+        enabled = True,
+        flag_sets = [
+            flag_set(
+                actions = all_compile_actions,
+                flag_groups = [flag_group(flags = ["-MDd"])],
+                with_features = [with_feature_set(features = ["msvc_runtime_debug"])],
+            ),
+            flag_set(
+                actions = all_compile_actions,
+                flag_groups = [flag_group(flags = ["-MD"])],
+                with_features = [with_feature_set(not_features = ["msvc_runtime_debug"])],
+            ),
+            # icx rejects OpenMP SIMD with the debug CRT (-Wdebug-option-simd); Make: COMPILER.win.icx.
+            # Empty for clang-cl, and flag_group refuses an empty `flags` list.
+            flag_set(
+                actions = all_compile_actions,
+                flag_groups = ([flag_group(flags = ctx.attr.openmp_simd_flags)] if ctx.attr.openmp_simd_flags else []),
+                with_features = [with_feature_set(
+                    not_features = ["msvc_runtime_debug"],
+                )],
+            ),
+            # Make: `-MDd /debug:none` in dpcpp.mk.
+            flag_set(
+                actions = all_compile_actions,
+                flag_groups = [flag_group(flags = ["/debug:none"])],
+                with_features = [with_feature_set(
+                    features = ["dpc++", "msvc_runtime_debug"],
+                )],
+            ),
+        ],
+    )
+
+    # icx omits the SYCL import library when the device objects come in a /WHOLEARCHIVE
+    # library, leaving __sycl_register_lib unresolved. Make: sycl$d.lib.
+    sycl_runtime_library_feature = feature(
+        name = "sycl_runtime_library",
+        enabled = True,
+        flag_sets = [
+            flag_set(
+                actions = all_link_actions + lto_index_actions,
+                flag_groups = [flag_group(flags = ["sycld.lib"])],
+                with_features = [with_feature_set(
+                    features = ["dpc++", "msvc_runtime_debug"],
+                )],
+            ),
+            flag_set(
+                actions = all_link_actions + lto_index_actions,
+                flag_groups = [flag_group(flags = ["sycl.lib"])],
+                with_features = [with_feature_set(
+                    features = ["dpc++"],
+                    not_features = ["msvc_runtime_debug"],
+                )],
+            ),
+        ],
+    )
+
+    # No `supports_pic`: PE/COFF has no PIC variant, and cc_module rejects two object variants.
+    supports_dynamic_linker_feature = common.supports_dynamic_linker_feature()
+    do_not_link_dynamic_dependencies_feature = common.do_not_link_dynamic_dependencies_feature()
+    no_legacy_features_feature = common.no_legacy_features_feature()
+
+    # With these two features cc_common.link declares the DLL's import library, as for rules_cc's MSVC.
+    # has_configured_linker_path keeps the action config's linker instead of Bazel's wrapper script.
+    targets_windows_feature = feature(name = "targets_windows", enabled = True)
+    supports_interface_shared_libraries_feature = feature(
+        name = "supports_interface_shared_libraries",
+        enabled = True,
+    )
+    has_configured_linker_path_feature = feature(
+        name = "has_configured_linker_path",
+        enabled = True,
+    )
+
+    # Bazel sets interface_library_output_path to "ignored" on executable links, so a test that
+    # exports symbols would write ignored.lib/.exp in the exec root, racing the parallel links.
+    interface_library_output_flags_feature = feature(
+        name = "interface_library_output_flags",
+        enabled = True,
+        flag_sets = [flag_set(
+            actions = dynamic_library_link_actions,
+            flag_groups = [flag_group(
+                flags = ["/IMPLIB:%{interface_library_output_path}"],
+                # Bazel supplies the path "ignored" when no import library is requested.
+                expand_if_equal = variable_with_value(
+                    name = "generate_interface_library",
+                    value = "yes",
+                ),
+            )],
+        )],
+    )
+
+    # INCLUDE and LIB from the configure-time shell, so actions find the MSVC, SDK and oneAPI files.
     msvc_env_entries = []
     if ctx.attr.env_include:
         msvc_env_entries.append(env_entry(key = "INCLUDE", value = ctx.attr.env_include))
@@ -229,16 +212,7 @@ def _impl(ctx):
         )] if msvc_env_entries else [],
     )
 
-    compiler_input_flags_feature = feature(
-        name = "compiler_input_flags",
-        flag_sets = [flag_set(
-            actions = all_compile_actions,
-            flag_groups = [flag_group(
-                flags = ["-c", "%{source_file}"],
-                expand_if_available = "source_file",
-            )],
-        )],
-    )
+    compiler_input_flags_feature = common.compiler_input_flags_feature()
 
     compiler_output_flags_feature = feature(
         name = "compiler_output_flags",
@@ -261,140 +235,32 @@ def _impl(ctx):
         )],
     )
 
-    linker_param_file_feature = feature(
-        name = "linker_param_file",
-        flag_sets = [flag_set(
-            actions = all_link_actions + [ACTION_NAMES.cpp_link_static_library],
-            flag_groups = [flag_group(
-                flags = ["@%{linker_param_file}"],
-                expand_if_available = "linker_param_file",
-            )],
-        )],
+    linker_param_file_feature = common.linker_param_file_feature()
+
+    default_compile_flags_feature = common.default_compile_flags_feature(ctx.attr)
+
+    default_link_flags_feature = common.default_link_flags_feature(
+        ctx.attr.link_flags_cc,
+        ctx.attr.link_flags_dpcc,
+        ctx.attr.opt_link_flags,
     )
 
-    default_compile_flags_feature = feature(
-        name = "default_compile_flags",
+    user_compile_flags_feature = common.user_compile_flags_feature()
+
+    user_link_flags_feature = common.user_link_flags_feature()
+
+    default_dynamic_libraries_feature = common.default_dynamic_libraries_feature(
+        ctx.attr.dynamic_link_libs,
+    )
+
+    # DPC++ links go through icx so it adds the SYCL device libraries.
+    dpc_linker_mode_feature = feature(
+        name = "dpc_linker_mode",
         enabled = True,
-        flag_sets = [
-            flag_set(
-                actions = all_compile_actions,
-                flag_groups = ([flag_group(flags = ctx.attr.compile_flags_cc)]
-                               if ctx.attr.compile_flags_cc else []),
-                with_features = [with_feature_set(not_features = ["dpc++"])],
-            ),
-            flag_set(
-                actions = all_compile_actions,
-                flag_groups = ([flag_group(flags = ctx.attr.compile_flags_dpcc)]
-                               if ctx.attr.compile_flags_dpcc else []),
-                with_features = [with_feature_set(features = ["dpc++"])],
-            ),
-            flag_set(
-                actions = all_compile_actions,
-                flag_groups = ([flag_group(flags = ctx.attr.dbg_compile_flags)]
-                               if ctx.attr.dbg_compile_flags else []),
-                with_features = [with_feature_set(features = ["dbg"])],
-            ),
-            flag_set(
-                actions = all_compile_actions,
-                flag_groups = ([flag_group(flags = ctx.attr.opt_compile_flags)]
-                               if ctx.attr.opt_compile_flags else []),
-                with_features = [with_feature_set(features = ["opt"])],
-            ),
-            flag_set(
-                actions = all_compile_actions,
-                flag_groups = [flag_group(flags = ["/Qstd:c++11"])],
-                with_features = [with_feature_set(features = ["c++11"])],
-            ),
-            flag_set(
-                actions = all_compile_actions,
-                flag_groups = [flag_group(flags = ["/Qstd:c++14"])],
-                with_features = [with_feature_set(features = ["c++14"])],
-            ),
-            flag_set(
-                actions = all_compile_actions,
-                flag_groups = [flag_group(flags = ["/Qstd:c++17"])],
-                with_features = [with_feature_set(features = ["c++17"])],
-            ),
-            flag_set(
-                actions = all_compile_actions,
-                flag_groups = ([flag_group(flags = ctx.attr.compile_flags_pedantic_cc)]
-                               if ctx.attr.compile_flags_pedantic_cc else []),
-                with_features = [with_feature_set(features = ["pedantic"],
-                                                  not_features = ["dpc++"])],
-            ),
-            flag_set(
-                actions = all_compile_actions,
-                flag_groups = ([flag_group(flags = ctx.attr.compile_flags_pedantic_dpcc)]
-                               if ctx.attr.compile_flags_pedantic_dpcc else []),
-                with_features = [with_feature_set(features = ["dpc++", "pedantic"])],
-            ),
-            flag_set(
-                actions = all_cpp_compile_actions + [ACTION_NAMES.lto_backend],
-                flag_groups = ([flag_group(flags = ctx.attr.cxx_flags)]
-                               if ctx.attr.cxx_flags else []),
-            ),
-        ],
-    )
-
-    default_link_flags_feature = feature(
-        name = "default_link_flags",
-        enabled = True,
-        flag_sets = [
-            flag_set(
-                actions = all_link_actions + lto_index_actions,
-                flag_groups = ([flag_group(flags = ctx.attr.link_flags_cc)]
-                               if ctx.attr.link_flags_cc else []),
-                with_features = [with_feature_set(not_features = ["dpc++"])],
-            ),
-            flag_set(
-                actions = all_link_actions + lto_index_actions,
-                flag_groups = ([flag_group(flags = ctx.attr.link_flags_dpcc)]
-                               if ctx.attr.link_flags_dpcc else []),
-                with_features = [with_feature_set(features = ["dpc++"])],
-            ),
-            flag_set(
-                actions = all_link_actions + lto_index_actions,
-                flag_groups = ([flag_group(flags = ctx.attr.opt_link_flags)]
-                               if ctx.attr.opt_link_flags else []),
-                with_features = [with_feature_set(features = ["opt"])],
-            ),
-        ],
-    )
-
-    user_compile_flags_feature = feature(
-        name = "user_compile_flags",
-        enabled = True,
-        flag_sets = [flag_set(
-            actions = all_compile_actions,
-            flag_groups = [flag_group(
-                flags = ["%{user_compile_flags}"],
-                iterate_over = "user_compile_flags",
-                expand_if_available = "user_compile_flags",
-            )],
-        )],
-    )
-
-    user_link_flags_feature = feature(
-        name = "user_link_flags",
         flag_sets = [flag_set(
             actions = all_link_actions + lto_index_actions,
-            flag_groups = [flag_group(
-                flags = ["%{user_link_flags}"],
-                iterate_over = "user_link_flags",
-                expand_if_available = "user_link_flags",
-            )],
-        )],
-    )
-
-    default_dynamic_libraries_feature = feature(
-        name = "default_dynamic_libraries",
-        flag_sets = [flag_set(
-            actions = all_link_actions + lto_index_actions,
-            flag_groups = ([flag_group(flags = ctx.attr.dynamic_link_libs)]
-                           if ctx.attr.dynamic_link_libs else []),
-            with_features = [with_feature_set(
-                not_features = ["do_not_link_dynamic_dependencies"],
-            )],
+            flag_groups = [flag_group(flags = ["/link"])],
+            with_features = [with_feature_set(features = ["dpc++"])],
         )],
     )
 
@@ -403,14 +269,11 @@ def _impl(ctx):
         enabled = True,
         flag_sets = [flag_set(
             actions = all_compile_actions,
-            flag_groups = ([flag_group(flags = ctx.attr.deterministic_compile_flags)]
-                           if ctx.attr.deterministic_compile_flags else []),
+            flag_groups = ([flag_group(flags = ctx.attr.deterministic_compile_flags)] if ctx.attr.deterministic_compile_flags else []),
         )],
     )
 
-    # Windows DLLs live alongside their import .lib. clang-cl forwards
-    # library search paths to lld-link when they start with `-libpath:`
-    # (lowercase, no slash prefix that confuses its input-file detector).
+    # clang-cl forwards `-libpath:` to lld-link; a `/` prefix would be taken for an input file.
     library_search_directories_feature = feature(
         name = "library_search_directories",
         flag_sets = [flag_set(
@@ -443,7 +306,6 @@ def _impl(ctx):
         )],
     )
 
-    # Force-include a header (`-include foo.h` in gcc; `/FI foo.h` in clang-cl).
     includes_feature = feature(
         name = "includes",
         enabled = True,
@@ -465,10 +327,7 @@ def _impl(ctx):
         )],
     )
 
-    # clang-cl accepts `-I<dir>` / `/I <dir>` for user includes and `/imsvc <dir>`
-    # for system-include paths (the clang-cl equivalent of `-isystem`). Quote
-    # includes have no distinct syntax in MSVC-driver mode, so they collapse
-    # into plain `/I`.
+    # clang-cl has no quote-include flag, so quote includes become `/I`.
     include_paths_feature = feature(
         name = "include_paths",
         enabled = True,
@@ -499,10 +358,6 @@ def _impl(ctx):
         )],
     )
 
-    # Libraries-to-link uses clang-style -l wiring; lld-link accepts it when
-    # invoked via the icx/icpx driver. Note: we do NOT emit -Wl,--start-lib /
-    # --whole-archive because those are ld/GNU-only. Static libraries end up
-    # as plain positional .lib paths, which MSVC-style linkers handle.
     libraries_to_link_feature = feature(
         name = "libraries_to_link",
         flag_sets = [
@@ -549,8 +404,7 @@ def _impl(ctx):
                                 value = "interface_library",
                             ),
                         ),
-                        # MSVC-style: dynamic libraries link via their import
-                        # .lib name as a positional argument (no `-l`).
+                        # Dynamic libraries link through their import .lib.
                         flag_group(
                             flags = ["%{libraries_to_link.name}.lib"],
                             expand_if_equal = variable_with_value(
@@ -568,9 +422,6 @@ def _impl(ctx):
         ],
     )
 
-    # On Windows the archiver is `lib.exe`; it accepts `/OUT:<output>` and
-    # takes object files as positional args. We invoke it through lld-link
-    # --lib-compat syntax (llvm-lib / lib.exe both understand /OUT:).
     archiver_flags_feature = feature(
         name = "archiver_flags",
         flag_sets = [
@@ -608,9 +459,7 @@ def _impl(ctx):
         ],
     )
 
-    # icx in clang-cl mode emits dependency info via clang-style flags passed
-    # through `/clang:` so they don't collide with MSVC's `-MD` (which in
-    # clang-cl means "link against msvcrt", not "generate .d file").
+    # Passed through `/clang:`, because `-MD` in clang-cl selects the CRT.
     dependency_file_feature = feature(
         name = "dependency_file",
         enabled = True,
@@ -635,35 +484,43 @@ def _impl(ctx):
         )],
     )
 
-    # The link tool is lld-link.exe directly (see _find_tools_icx in
-    # cc_toolchain_win.bzl). lld-link uses linker-native MSVC syntax:
-    #   /OUT:<path>     to name the artifact (exe or dll)
-    #   /IMPLIB:<path>  to name the DLL's import library
-    #   /DLL            to build a DLL
-    # These spellings also work when forwarded by icx's clang-cl driver
-    # (which is how the DPC++ link path uses them).
     output_execpath_flags_feature = feature(
         name = "output_execpath_flags",
-        flag_sets = [flag_set(
-            actions = all_link_actions + lto_index_actions,
-            flag_groups = [flag_group(
-                flags = ["/OUT:%{output_execpath}"],
-                expand_if_available = "output_execpath",
-            )],
-        )],
+        flag_sets = [
+            flag_set(
+                actions = all_link_actions + lto_index_actions,
+                flag_groups = [flag_group(
+                    flags = ["/OUT:%{output_execpath}"],
+                    expand_if_available = "output_execpath",
+                )],
+                with_features = [with_feature_set(not_features = ["dpc++"])],
+            ),
+            flag_set(
+                actions = all_link_actions + lto_index_actions,
+                flag_groups = [flag_group(
+                    flags = ["-o%{output_execpath}"],
+                    expand_if_available = "output_execpath",
+                )],
+                with_features = [with_feature_set(features = ["dpc++"])],
+            ),
+        ],
     )
 
+    # Non-DPC links run lld-link and take `/DLL`; DPC++ links pass `-LD` to the icx driver, as Make.
     shared_flag_feature = feature(
         name = "shared_flag",
-        flag_sets = [flag_set(
-            actions = [
-                ACTION_NAMES.cpp_link_dynamic_library,
-                ACTION_NAMES.cpp_link_nodeps_dynamic_library,
-                ACTION_NAMES.lto_index_for_dynamic_library,
-                ACTION_NAMES.lto_index_for_nodeps_dynamic_library,
-            ],
-            flag_groups = [flag_group(flags = ["/DLL"])],
-        )],
+        flag_sets = [
+            flag_set(
+                actions = dynamic_library_link_actions,
+                flag_groups = [flag_group(flags = ["/DLL"])],
+                with_features = [with_feature_set(not_features = ["dpc++"])],
+            ),
+            flag_set(
+                actions = dynamic_library_link_actions,
+                flag_groups = [flag_group(flags = ["-LD"])],
+                with_features = [with_feature_set(features = ["dpc++"])],
+            ),
+        ],
     )
 
     # --- assemble feature list ---------------------------------------------
@@ -671,38 +528,19 @@ def _impl(ctx):
     features = [
         no_legacy_features_feature,
         msvc_env_feature,
-        dpc_feature,
-        cxx11_feature,
-        cxx14_feature,
-        cxx17_feature,
-        pedantic_feature,
-        dbg_feature,
-        opt_feature,
+    ]
+    features.extend(common.marker_features(ctx.attr.dpcc_path))
+    features.extend([
+        msvc_runtime_debug_feature,
+        runtime_library_feature,
         supports_dynamic_linker_feature,
+        targets_windows_feature,
+        supports_interface_shared_libraries_feature,
+        has_configured_linker_path_feature,
         do_not_link_dynamic_dependencies_feature,
         default_compile_flags_feature,
-    ]
-
-    for cpu_id, flag_list in ctx.attr.cpu_flags_cc.items():
-        cpu_opt_feature = feature(
-            name = "{}_flags".format(cpu_id),
-            flag_sets = [
-                flag_set(
-                    actions = all_compile_actions,
-                    flag_groups = [flag_group(flags = flag_list)],
-                    with_features = [with_feature_set(not_features = ["dpc++"])],
-                ),
-                flag_set(
-                    actions = all_compile_actions,
-                    flag_groups = [flag_group(
-                        flags = ctx.attr.cpu_flags_dpcc[cpu_id],
-                    )],
-                    with_features = [with_feature_set(features = ["dpc++"])],
-                ),
-            ],
-        )
-        features.append(cpu_opt_feature)
-
+    ])
+    features.extend(common.cpu_opt_features(ctx.attr.cpu_flags_cc, ctx.attr.cpu_flags_dpcc))
     features.extend([
         user_compile_flags_feature,
         preprocessor_defines_feature,
@@ -712,9 +550,18 @@ def _impl(ctx):
         dependency_file_feature,
         compiler_input_flags_feature,
         compiler_output_flags_feature,
+        default_link_flags_feature,
+        # Before `/link`: on a DPC++ link this is the only input the icx driver sees,
+        # which otherwise fails with "no input files".
+        sycl_runtime_library_feature,
+        # The icx driver flags go before the `/link` from dpc_linker_mode and the
+        # lld-link inputs after it; clang-cl ignores lld-link options.
         shared_flag_feature,
         output_execpath_flags_feature,
-        default_link_flags_feature,
+        dpc_linker_mode_feature,
+        # `/IMPLIB:` is a linker option, so it sits after `/link` on a DPC++
+        # link and overrides the `-implib:` the icx driver derives from `-o`.
+        interface_library_output_flags_feature,
         library_search_directories_feature,
         libraries_to_link_feature,
         user_link_flags_feature,
@@ -747,66 +594,37 @@ def _impl(ctx):
         artifact_name_pattern(
             category_name = "interface_library",
             prefix = "",
-            # Bazel only accepts `.ifso`, `.tbd`, `.if.lib`, or `.lib`.
-            # The release-staging rule renames these to the conventional
-            # `_dll.lib` Windows-Make naming (see release.bzl).
+            # Bazel accepts only `.ifso`, `.tbd`, `.if.lib` or `.lib`; the release rule renames to `_dll.lib`.
             extension = ".if.lib",
         ),
     ]
 
-    return cc_common.create_cc_toolchain_config_info(
-        ctx = ctx,
-        features = features,
-        action_configs = action_configs,
+    return common.create_config_info(
+        ctx,
+        features,
+        action_configs,
         artifact_name_patterns = artifact_name_patterns,
-        cxx_builtin_include_directories = ctx.attr.cxx_builtin_include_directories,
-        toolchain_identifier = ctx.attr.toolchain_identifier,
-        host_system_name = ctx.attr.host_system_name,
-        target_system_name = ctx.attr.target_system_name,
-        target_cpu = ctx.attr.cpu,
-        target_libc = ctx.attr.target_libc,
-        compiler = ctx.attr.compiler,
-        abi_version = ctx.attr.abi_version,
-        abi_libc_version = ctx.attr.abi_libc_version,
     )
 
 cc_toolchain_config = rule(
     implementation = _impl,
-    attrs = {
-        "cpu": attr.string(mandatory = True),
-        "compiler": attr.string(mandatory = True),
-        "toolchain_identifier": attr.string(mandatory = True),
-        "host_system_name": attr.string(mandatory = True),
-        "target_system_name": attr.string(mandatory = True),
-        "target_libc": attr.string(mandatory = True),
-        "abi_version": attr.string(mandatory = True),
-        "abi_libc_version": attr.string(mandatory = True),
-        "cc_path": attr.string(mandatory = True),
-        "dpcc_path": attr.string(mandatory = True),
-        "cc_link_path": attr.string(mandatory = True),
-        "dpcc_link_path": attr.string(mandatory = True),
-        "ar_path": attr.string(mandatory = True),
-        "cxx_builtin_include_directories": attr.string_list(),
-        "compile_flags_cc": attr.string_list(),
-        "compile_flags_dpcc": attr.string_list(),
-        "compile_flags_pedantic_cc": attr.string_list(),
-        "compile_flags_pedantic_dpcc": attr.string_list(),
-        "dbg_compile_flags": attr.string_list(),
-        "opt_compile_flags": attr.string_list(),
-        "cxx_flags": attr.string_list(),
-        "link_flags_cc": attr.string_list(),
-        "link_flags_dpcc": attr.string_list(),
-        "dynamic_link_libs": attr.string_list(),
-        "opt_link_flags": attr.string_list(),
-        "deterministic_compile_flags": attr.string_list(),
-        "cpu_flags_cc": attr.string_list_dict(),
-        "cpu_flags_dpcc": attr.string_list_dict(),
-        # `INCLUDE` / `LIB` / `PATH` values captured at repo-configure time
-        # so bazel-sandboxed compile and link actions can find MSVC + Windows
-        # SDK + oneAPI headers/libs without the shell env being inherited.
-        "env_include": attr.string(default = ""),
-        "env_lib": attr.string(default = ""),
-        "env_path": attr.string(default = ""),
-    },
+    attrs = dict(
+        COMMON_ATTRS,
+        # A standalone linker (`lld-link` or `link`); Linux links through the compiler driver.
+        cc_link_path = attr.string(mandatory = True),
+        dpcc_link_path = attr.string(mandatory = True),
+        # `/Qstd:` is Intel-only; clang-cl warns on it, which -Werror makes fatal.
+        cxx_std_flag_prefix = attr.string(default = "/Qstd:"),
+        # `-Qopenmp-simd` for icx, empty for clang-cl; release CRT only.
+        openmp_simd_flags = attr.string_list(),
+        # Captured at configure time, so actions find the MSVC, SDK and oneAPI files without the shell env.
+        env_include = attr.string(default = ""),
+        env_lib = attr.string(default = ""),
+        env_path = attr.string(default = ""),
+        _msvc_runtime = attr.label(
+            default = "@config//:msvc_runtime",
+            providers = [ConfigFlagInfo],
+        ),
+    ),
     provides = [CcToolchainConfigInfo],
 )

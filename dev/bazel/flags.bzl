@@ -14,16 +14,16 @@
 # limitations under the License.
 #===============================================================================
 
+# Per-compiler -fwrapv and -fno-delete-null-pointer-checks, as in Make: gcc both, icpx -fwrapv, icx/clang neither.
+# icx stops vectorizing some loops (e.g. argmax) with -fwrapv, so it does not get it.
 lnx_cc_common_flags = [
-    "-fwrapv",
     "-fstack-protector-strong",
-    "-fno-delete-null-pointer-checks",
     "-Werror",
+    "-Wno-empty-body",
     "-Wformat",
     "-Wformat-security",
     "-Wreturn-type",
-    # TODO: This option was added to suppress deprecation warnings.
-    #       To be removed in oneDAL 2026.0.
+    # TODO: remove in oneDAL 2026.0.
     "-Wno-deprecated-declarations",
 ]
 
@@ -41,27 +41,69 @@ lnx_cc_flags = {
     "pedantic": lnx_cc_pedantic_flags,
 }
 
-# icx/icpx on Windows run in their native clang-cl driver mode, so flags
-# use MSVC-style spellings. Mirrors dev/make/compiler_definitions/{icx,dpcpp}.mkl.32e.mk
-# (COMPILER.win.icx / COMPILER.win.dpcpp).
+# Per-compiler Linux flags, keyed by compiler, then category. Appended to
+# lnx_cc_flags[category]; a compiler or category not listed adds nothing.
+_LNX_ICX_FLAGS = [
+    "-qopenmp-simd",
+    # Keeps __svml_* references, which gcc cannot resolve, out of static archives.
+    "-no-intel-lib",
+    "-no-canonical-prefixes",
+]
+
+_LNX_ICPX_FLAGS = [
+    "-fwrapv",
+    "-no-intel-lib",
+    "-fsycl",
+    "-fno-canonical-system-headers",
+    "-no-canonical-prefixes",
+    "-Wno-gnu-zero-variadic-macro-arguments",
+]
+
+_LNX_GCC_FLAGS = [
+    "-Wno-gnu-zero-variadic-macro-arguments",
+    "-fopenmp-simd",
+    # Make: COMPILER.all.gnu.
+    "-fwrapv",
+    "-fno-strict-overflow",
+    "-fno-delete-null-pointer-checks",
+]
+
+_LNX_COMPILER_FLAGS = {
+    "gcc": {
+        "common": _LNX_GCC_FLAGS,
+        "pedantic": _LNX_GCC_FLAGS,
+    },
+    "clang": {
+        # Unhonored vectorization pragmas; icx/icpx honor them, so they keep the warning.
+        "common": ["-Wno-pass-failed"],
+        "pedantic": ["-Wno-pass-failed"],
+    },
+    "icx": {
+        "common": _LNX_ICX_FLAGS,
+    },
+    "icpx": {
+        "common": _LNX_ICPX_FLAGS,
+        "pedantic": _LNX_ICPX_FLAGS + ["-Wno-unused-command-line-argument"],
+    },
+}
+
+# icx/icpx on Windows use clang-cl spellings; mirrors COMPILER.win.icx in icx.mkl.32e.mk.
+# -Qopenmp-simd comes from the runtime_library feature: icx rejects it with the debug CRT.
 win_icx_common_flags = [
-    "-MD",
     "-nologo",
     "-WX",
-    "-Qopenmp-simd",
+    # No -EHsc: as in Make, only oneAPI objects get it, from dal_module.
+    # Keeps __svml_* references out of the released .lib files (`-Zl.icx` in Make).
+    "-Qno-intel-lib",
     "-Wno-deprecated-declarations",
     "-Wno-ignored-attributes",
-    # Silence icx's "loop not vectorized" pass-failed diagnostic so it does
-    # not combine with `-WX`. Matches `-Wno-pass-failed` from `-DEBC.icx`.
+    "-Wno-empty-body",
     "-Wno-pass-failed",
-    # icx 2026 is stricter about [[nodiscard]] than older toolchains;
-    # suppress to avoid failing third-party headers (fmt, Catch2) that
-    # ignore nodiscard-returning functions called for side effects.
+    # fmt and Catch2 headers discard [[nodiscard]] results.
     "-Wno-unused-result",
     "-Wno-unused-variable",
 ]
 
-# Matches `pedantic.opts.win.icx` / `pedantic.opts.win.dpcpp` in the Makefile.
 win_icx_pedantic_flags = [
     "-Wall",
     "-Wextra",
@@ -74,63 +116,103 @@ win_icx_flags = {
     "pedantic": win_icx_pedantic_flags,
 }
 
+# Upstream clang-cl, used for winarm; mirrors COMPILER.win.clang in clang.ref.arm.mk.
+# The CRT flag (-MD/-MDd) comes from the toolchain's msvc_runtime_debug feature.
+win_clang_common_flags = [
+    "-Werror",
+    "-Wno-empty-body",
+    "-Wreturn-type",
+    "-Wno-deprecated-declarations",
+    # No -EHsc, as for icx.
+    # clang-cl reports every vectorization pragma it cannot honor.
+    "-Wno-pass-failed",
+]
+
+# Make has none for winarm, and under clang-cl `-Wall` means `-Weverything`.
+win_clang_pedantic_flags = []
+
+win_clang_flags = {
+    "common": win_clang_common_flags,
+    "pedantic": win_clang_pedantic_flags,
+}
+
+# Windows flags, keyed by compiler, then category. cl is not listed: it uses
+# the rules_cc MSVC auto-config and gets none of these flags.
+_WIN_COMPILER_FLAGS = {
+    "icx": win_icx_flags,
+    "icpx": {
+        "common": win_icx_flags["common"] + ["-fsycl"],
+        "pedantic": win_icx_flags["pedantic"],
+    },
+    "clang": win_clang_flags,
+}
+
+# clang-cl targets the arch of its own binary unless told otherwise.
+_WIN_CLANG_TARGET_TRIPLE = {
+    "arm": "aarch64-pc-windows-msvc",
+    "intel64": "x86_64-pc-windows-msvc",
+}
+
+def get_win_clang_target_flags(arch_id):
+    return ["--target={}".format(_WIN_CLANG_TARGET_TRIPLE[arch_id])]
+
 def get_default_flags(arch_id, os_id, compiler_id, category = "common"):
     _check_flag_category(category)
     if os_id == "lnx":
-        flags = lnx_cc_flags[category]
-        if compiler_id == "icx" and category == "common":
-            flags = flags + [
-                "-qopenmp-simd",
-                "-no-intel-lib=libirc",
-                "-no-canonical-prefixes",
-            ]
-        if compiler_id == "icpx":
-            flags = flags + [
-                "-fsycl",
-                "-fno-canonical-system-headers",
-                "-no-canonical-prefixes",
-                "-Wno-gnu-zero-variadic-macro-arguments",
-            ]
-        if compiler_id == "icpx" and category == "pedantic":
-            # TODO: Consider removing
-            flags = flags + ["-Wno-unused-command-line-argument"]
-        if compiler_id == "gcc":
-            flags = flags + [
-                "-Wno-gnu-zero-variadic-macro-arguments",
-                "-fopenmp-simd",
-            ]
-        if compiler_id not in ["icx", "icpx"]:
-            flags = flags + ["-fno-strict-overflow"]
+        flags = lnx_cc_flags[category] + _LNX_COMPILER_FLAGS.get(compiler_id, {}).get(category, [])
+        if arch_id in ["arm", "riscv64"]:
+            # A single ISA variant, so -march goes on every compile action.
+            flags = flags + _get_single_variant_march_flags(arch_id)
+            flags = flags + _SINGLE_VARIANT_COMPILER_FLAGS.get(arch_id, {}).get(compiler_id, {}).get(category, [])
         return flags
     if os_id == "win":
-        if compiler_id in ["icx", "icpx"]:
-            flags = win_icx_flags[category]
-            if compiler_id == "icpx" and category == "common":
-                flags = flags + ["-fsycl"]
-            return flags
-        # cl / other fall through to empty; cl path uses the rules_cc
-        # MSVC auto-config and does not consume these flags.
-        return []
+        flags = _WIN_COMPILER_FLAGS.get(compiler_id, {}).get(category, [])
+        if compiler_id == "clang" and category == "common":
+            flags = flags + get_win_clang_target_flags(arch_id)
+            if arch_id in _SINGLE_VARIANT_MARCH_FLAGS:
+                flags = flags + _get_single_variant_march_flags(arch_id)
+        return flags
     fail("Unsupported OS")
 
+_SINGLE_VARIANT_MARCH_FLAGS = {
+    "arm": ["-march=armv8-a+sve"],
+    "riscv64": ["-march=rv64gc_v1p0_zvl128b"],
+}
+
+# Extra flags for single-variant arch, keyed by arch, compiler, then category.
+# Appended after the -march flag.
+_SINGLE_VARIANT_COMPILER_FLAGS = {
+    "arm": {
+        "gcc": {
+            "common": ["-ftree-vectorize"],
+        },
+    },
+}
+
+_SINGLE_VARIANT_ISA_ID = {
+    "arm": "sve",
+    "riscv64": "rv64",
+}
+
+def _get_single_variant_march_flags(arch_id):
+    return _SINGLE_VARIANT_MARCH_FLAGS[arch_id]
+
+# -march per x86-64 ISA variant; icx and icpx spell Skylake-SP `skx`.
+_X86_CPU_FLAGS = {
+    "sse2": ["-march=nocona"],
+    "avx2": ["-march=haswell"],
+    "avx512": ["-march=skylake-avx512"],
+}
+
+_X86_CPU_FLAGS_INTEL = dict(_X86_CPU_FLAGS, avx512 = ["-march=skx"])
+
 def get_cpu_flags(arch_id, os_id, compiler_id):
-    sse2 = []
-    avx2 = []
-    avx512 = []
-    if compiler_id == "gcc":
-        sse2 = ["-march=nocona"]
-        avx2 = ["-march=haswell"]
-        avx512 = ["-march=haswell"]
-    elif compiler_id in ["icx", "icpx"]:
-        # icx on Windows accepts -march like its Linux counterpart.
-        sse2 = ["-march=nocona"]
-        avx2 = ["-march=haswell"]
-        avx512 = ["-march=skx"]
-    return {
-        "sse2": sse2,
-        "avx2": avx2,
-        "avx512": avx512,
-    }
+    if arch_id in ["arm", "riscv64"]:
+        # Repeats the common -march only because flag_group() needs a non-empty list.
+        return {
+            _SINGLE_VARIANT_ISA_ID[arch_id]: _get_single_variant_march_flags(arch_id),
+        }
+    return _X86_CPU_FLAGS_INTEL if compiler_id in ["icx", "icpx"] else _X86_CPU_FLAGS
 
 def _check_flag_category(category):
     if not category in ["common", "pedantic"]:

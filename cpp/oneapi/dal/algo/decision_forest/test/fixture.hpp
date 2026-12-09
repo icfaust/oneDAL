@@ -20,7 +20,11 @@
 #include "oneapi/dal/test/engine/fixtures.hpp"
 #include "oneapi/dal/test/engine/math.hpp"
 
+#include <cmath>
 #include <list>
+#include <random>
+#include <type_traits>
+#include <vector>
 
 #define sizeofa(p) sizeof(p) / sizeof(*p)
 
@@ -136,8 +140,7 @@ public:
         return std::make_tuple(data, data_test, checker_list);
     }
 
-    auto get_reg_dataframe_base() {
-        const double required_mse = 0.05;
+    auto get_reg_dataframe_base(const double required_mse = 0.05) {
         constexpr std::int64_t row_count_train = 10;
         constexpr std::int64_t row_count_test = 5;
         constexpr std::int64_t column_count = 3;
@@ -270,6 +273,216 @@ public:
             CAPTURE(tree_idx);
             model.traverse_depth_first(tree_idx, std::forward<Checker>(check));
         }
+    }
+
+    std::int64_t count_model_nodes(const df::model<Task>& model) {
+        std::int64_t node_count = 0;
+        model_traverse_check(model, [&](const node_info<Task>& node) {
+            ++node_count;
+            return true;
+        });
+        return node_count;
+    }
+
+    /// Trains a bootstrapped forest of `tree_count` trees with `engine` and returns the leaf sizes
+    /// of each tree in traversal order, which identify its bootstrap sample and splits.
+    ///
+    /// @param[in] engine     The engine type of the forest.
+    /// @param[in] tree_count The number of trees.
+    std::vector<std::vector<std::int64_t>> train_leaf_sizes(engine_type engine,
+                                                            std::int64_t tree_count) {
+        constexpr std::int64_t row_count = 256;
+
+        auto x_arr = array<float>::empty(row_count);
+        auto y_arr = array<float>::empty(row_count);
+        float* x_ptr = x_arr.get_mutable_data();
+        float* y_ptr = y_arr.get_mutable_data();
+        for (std::int64_t i = 0; i < row_count; ++i) {
+            x_ptr[i] = static_cast<float>(i);
+            y_ptr[i] = static_cast<float>(i % 2);
+        }
+        const auto x = dal::homogen_table::wrap(x_ptr, row_count, 1);
+        const auto y = dal::homogen_table::wrap(y_ptr, row_count, 1);
+
+        auto desc = this->get_default_descriptor();
+        if constexpr (std::is_same_v<Task, decision_forest::task::classification>) {
+            desc.set_class_count(2);
+        }
+        desc.set_tree_count(tree_count);
+        desc.set_features_per_node(1);
+        desc.set_bootstrap(true);
+        desc.set_engine_type(engine);
+        const auto model = this->train(desc, x, y).get_model();
+
+        struct leaf_size_collector {
+            std::vector<std::int64_t>* out;
+            bool operator()(const leaf_node_info<Task>& info) {
+                out->push_back(info.get_sample_count());
+                return true;
+            }
+            bool operator()(const split_node_info<Task>& info) {
+                return true;
+            }
+        };
+
+        std::vector<std::vector<std::int64_t>> trees(tree_count);
+        for (std::int64_t t = 0; t < tree_count; ++t) {
+            model.traverse_depth_first(t, leaf_size_collector{ &trees[t] });
+        }
+        return trees;
+    }
+
+    /// Checks that the trees of a bootstrapped forest are not all the same, which they are when
+    /// every tree draws from the same random stream.
+    ///
+    /// @param[in] engine The engine type of the forest.
+    void check_trees_draw_different_streams(engine_type engine) {
+        const auto trees = train_leaf_sizes(engine, 4);
+        bool all_same = true;
+        for (std::size_t t = 1; t < trees.size(); ++t) {
+            all_same = all_same && (trees[t] == trees[0]);
+        }
+        REQUIRE(!all_same);
+    }
+
+    /// Checks that two engines with the same seed train different forests, so the descriptor's
+    /// engine type reaches the training kernel.
+    ///
+    /// @param[in] first  One engine type.
+    /// @param[in] second Another engine type.
+    void check_engine_type_changes_forest(engine_type first, engine_type second) {
+        REQUIRE(train_leaf_sizes(first, 4) != train_leaf_sizes(second, 4));
+    }
+
+    /// Checks that two fits on the same data give the same forest, OOB errors and variable
+    /// importance. The fits differ only in how the threads are scheduled.
+    void check_two_fits_match() {
+        constexpr bool is_cls = std::is_same_v<Task, decision_forest::task::classification>;
+        constexpr std::int64_t row_count = 2000;
+        constexpr std::int64_t column_count = 4;
+        constexpr std::int64_t class_count = 3;
+
+        auto x_arr = array<Float>::zeros(row_count * column_count);
+        auto y_arr = array<Float>::zeros(row_count);
+        Float* x_ptr = x_arr.get_mutable_data();
+
+        std::mt19937 rng(7777);
+        std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+        for (std::int64_t i = 0; i < row_count; ++i) {
+            float row[column_count];
+            for (std::int64_t j = 0; j < column_count; ++j) {
+                row[j] = dist(rng);
+                x_ptr[i * column_count + j] = row[j];
+            }
+            const float y = is_cls ? static_cast<float>((row[0] + row[1] > 0.0f) + (row[2] > 0.5f))
+                                   : row[0] * row[0] + row[1] - 0.5f * row[2];
+            y_arr.get_mutable_data()[i] = y;
+        }
+        const auto x = dal::homogen_table::wrap(x_arr, row_count, column_count);
+        const auto y = dal::homogen_table::wrap(y_arr, row_count, 1);
+
+        auto desc = this->get_default_descriptor();
+        if constexpr (is_cls) {
+            desc.set_class_count(class_count);
+        }
+        desc.set_tree_count(10);
+        desc.set_observations_per_tree_fraction(0.3);
+        desc.set_error_metric_mode(error_metric_mode::out_of_bag_error_per_observation);
+        desc.set_variable_importance_mode(variable_importance_mode::mdi);
+
+        const auto ref_result = this->train(desc, x, y);
+        const auto other_result = this->train(desc, x, y);
+
+        const auto ref_infer = this->infer(desc, ref_result.get_model(), x);
+        const auto other_infer = this->infer(desc, other_result.get_model(), x);
+
+        const auto ref_resp = dal::row_accessor<const double>(ref_infer.get_responses()).pull();
+        const auto other_resp = dal::row_accessor<const double>(other_infer.get_responses()).pull();
+        const auto ref_oob =
+            dal::row_accessor<const double>(ref_result.get_oob_err_per_observation()).pull();
+        const auto other_oob =
+            dal::row_accessor<const double>(other_result.get_oob_err_per_observation()).pull();
+        REQUIRE(ref_resp.get_count() == row_count);
+        REQUIRE(ref_oob.get_count() == row_count);
+        for (std::int64_t i = 0; i < row_count; ++i) {
+            CAPTURE(i);
+            REQUIRE(ref_resp[i] == other_resp[i]);
+            REQUIRE(ref_oob[i] == other_oob[i]);
+        }
+
+        const auto ref_imp =
+            dal::row_accessor<const double>(ref_result.get_var_importance()).pull();
+        const auto other_imp =
+            dal::row_accessor<const double>(other_result.get_var_importance()).pull();
+        REQUIRE(ref_imp.get_count() == column_count);
+        for (std::int64_t j = 0; j < column_count; ++j) {
+            CAPTURE(j);
+            REQUIRE(ref_imp[j] == other_imp[j]);
+        }
+    }
+
+    // Trains a single fully-grown tree with and without a min_weight_fraction
+    // constraint and checks that the constrained model has significantly fewer
+    // nodes and that every leaf respects the effective minimum sample count.
+    // Unit weights are used so the weighted path is exercised while the effect
+    // mimics a plain sample-count limit.
+    void check_min_weight_fraction_reduces_node_count(splitter_mode splitter_mode_val) {
+        // Static, so the lambda below reads them as constants: MSVC rejects a captured
+        // constexpr local in `if constexpr`.
+        static constexpr bool is_cls = std::is_same_v<Task, decision_forest::task::classification>;
+        static constexpr std::int64_t row_count = 256;
+        static constexpr std::int64_t class_count = 2;
+        constexpr double min_weight_fraction = 0.1;
+
+        static float x_arr[row_count];
+        static float y_arr[row_count];
+        static float w_arr[row_count];
+        for (std::int64_t i = 0; i < row_count; ++i) {
+            x_arr[i] = static_cast<float>(i);
+            // Both patterns force many beneficial splits so a fully-grown tree
+            // is deep: staircase labels for classification, distinct monotonic
+            // responses for regression.
+            y_arr[i] = is_cls ? static_cast<float>((i / 8) % class_count) : static_cast<float>(i);
+            w_arr[i] = 1.0f;
+        }
+        const auto x = dal::homogen_table::wrap(x_arr, row_count, 1);
+        const auto y = dal::homogen_table::wrap(y_arr, row_count, 1);
+        const auto w = dal::homogen_table::wrap(w_arr, row_count, 1);
+
+        INFO("splitter mode = " +
+             std::string(splitter_mode_val == splitter_mode::best ? "best" : "random"));
+
+        const auto make_desc = [&](double fraction) {
+            auto desc = this->get_default_descriptor();
+            if constexpr (is_cls) {
+                desc.set_class_count(class_count);
+            }
+            desc.set_tree_count(1);
+            desc.set_features_per_node(1);
+            desc.set_bootstrap(false);
+            desc.set_min_observations_in_leaf_node(1);
+            desc.set_max_bins(row_count);
+            desc.set_min_bin_size(1);
+            desc.set_splitter_mode(splitter_mode_val);
+            desc.set_min_weight_fraction_in_leaf_node(fraction);
+            return desc;
+        };
+
+        const auto baseline_model = this->train(make_desc(0.001), x, y, w).get_model();
+        const auto constrained_model =
+            this->train(make_desc(min_weight_fraction), x, y, w).get_model();
+
+        const std::int64_t baseline_nodes = count_model_nodes(baseline_model);
+        const std::int64_t constrained_nodes = count_model_nodes(constrained_model);
+
+        CAPTURE(baseline_nodes, constrained_nodes);
+        INFO("constrained tree must have fewer nodes than the unconstrained one");
+        REQUIRE(constrained_nodes < baseline_nodes);
+
+        INFO("every leaf must hold at least ceil(fraction * n_samples) samples");
+        const std::int64_t min_samples =
+            static_cast<std::int64_t>(std::ceil(min_weight_fraction * row_count));
+        check_trees_node_min_sample_count(constrained_model, min_samples);
     }
 
     void check_trees_node_min_sample_count(const df::model<Task>& model,

@@ -16,4 +16,5 @@
 
 package(default_visibility = ["//visibility:public"])
 
-toolchain_type(name = "extra")
+# The Windows resource compiler (rc_toolchain.bzl), registered by the Windows toolchain repository.
+toolchain_type(name = "rc_toolchain_type")

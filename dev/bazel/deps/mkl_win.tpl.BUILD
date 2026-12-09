@@ -16,14 +16,22 @@ cc_library(
     srcs = [
         # Match Make's Windows CPU MKL linkage: static MKL interface, core, and TBB-thread archives.
         "lib/mkl_intel_ilp64.lib",
-        "lib/mkl_tbb_thread.lib",
         "lib/mkl_core.lib",
-    ],
+    ] + select({
+        # Only the threading layer has a debug-CRT variant (Make: `$d`, see deps.mkl.mk).
+        "@config//:msvc_runtime_debug": ["lib/mkl_tbb_threadd.lib"],
+        "//conditions:default": ["lib/mkl_tbb_thread.lib"],
+    }),
     deps = [
         ":headers",
         "@tbb//:tbb",
     ],
     defines = ["MKL_ILP64"],
+)
+
+filegroup(
+    name = "mkl_runtime",
+    srcs = glob(["bin/*.dll"], allow_empty = True),
 )
 
 cc_library(
@@ -36,6 +44,12 @@ cc_library(
 
 cc_library(
     name = "mkl_dpc_utils",
+    linkopts = [
+        "%{repo_root}/lib/mkl_core_dll.lib",
+        "%{repo_root}/lib/mkl_intel_lp64_dll.lib",
+        "%{repo_root}/lib/mkl_intel_thread_dll.lib",
+    # A oneAPI MKLROOT ships the SYCL domains; the downloaded wheels do not (DPC++ links then fail).
+    ] + ["%{repo_root}/" + lib for lib in glob(["lib/mkl_sycl_*_dll.lib"], allow_empty = True)],
 )
 
 cc_library(

@@ -15,6 +15,9 @@
 * limitations under the License.
 *******************************************************************************/
 
+#ifndef __PCA_DENSE_BASE_IMPL_I__
+#define __PCA_DENSE_BASE_IMPL_I__
+
 #include "src/algorithms/pca/pca_dense_base.h"
 
 namespace daal
@@ -57,6 +60,35 @@ services::Status PCADenseBase<algorithmFPType, cpu>::computeExplainedVariancesRa
     {
         explainedVariancesRatioArray[i] = eigenValuesArray[i] / sum;
     }
+    return services::Status();
+}
+
+template <typename algorithmFPType, CpuType cpu>
+services::Status PCADenseBase<algorithmFPType, cpu>::computeNoiseVariances(const data_management::NumericTable & eigenvalues,
+                                                                           const data_management::NumericTable & variances, double & noiseVariance)
+{
+    const size_t nComponents = eigenvalues.getNumberOfColumns();
+    const size_t nColumns    = variances.getNumberOfColumns();
+
+    ReadRows<algorithmFPType, cpu> eigenValuesBlock(const_cast<data_management::NumericTable &>(eigenvalues), 0, 1);
+    DAAL_CHECK_BLOCK_STATUS(eigenValuesBlock);
+    const algorithmFPType * const eigenValuesArray = eigenValuesBlock.get();
+    ReadRows<algorithmFPType, cpu> variancesBlock(const_cast<data_management::NumericTable &>(variances), 0, 1);
+    DAAL_CHECK_BLOCK_STATUS(variancesBlock);
+    const algorithmFPType * const variancesBlockArray = variancesBlock.get();
+    double totalVariance                              = 0.0;
+    for (size_t i = 0; i < nColumns; i++)
+    {
+        totalVariance += variancesBlockArray[i];
+    }
+
+    double explainedVariance = 0.0;
+    for (size_t i = 0; i < nComponents; i++)
+    {
+        explainedVariance += eigenValuesArray[i];
+    }
+
+    noiseVariance = (totalVariance - explainedVariance) / (nColumns - nComponents);
     return services::Status();
 }
 
@@ -135,3 +167,5 @@ void PCADenseBase<algorithmFPType, cpu>::signFlipArray(size_t size, algorithmFPT
 } // namespace pca
 } // namespace algorithms
 } // namespace daal
+
+#endif

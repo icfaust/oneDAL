@@ -117,7 +117,7 @@ public:
 
         SafeStatus safeStat;
 
-        daal::threader_for(nOuterBlocks, nOuterBlocks, [&](size_t outerBlock) {
+        daal::threader_for(nOuterBlocks, 1, [&](size_t outerBlock) {
             const size_t outerStart = outerBlock * outBlockSize;
             const size_t outerEnd   = outerBlock + 1 == nOuterBlocks ? nTest : outerStart + outBlockSize;
             const size_t outerSize  = outerEnd - outerStart;
@@ -335,6 +335,16 @@ protected:
 
     size_t getIndexesWithLessDistances(int * idx, FPType * array, size_t size, FPType cmp)
     {
+        // Once the heap is full, most rows of a block hold no distance below its maximum.
+        // The minimum vectorizes on every ISA and skips the scalar scan for those rows.
+        FPType minDistance = cmp;
+        PRAGMA_OMP_SIMD_ARGS(reduction(min : minDistance))
+        for (size_t i = 0; i < size; ++i)
+        {
+            minDistance = array[i] < minDistance ? array[i] : minDistance;
+        }
+        if (minDistance >= cmp) return 0;
+
         size_t count = 0;
 
         for (size_t i = 0; i < size; ++i)

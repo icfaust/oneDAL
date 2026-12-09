@@ -18,6 +18,7 @@
 #include "oneapi/dal/detail/policy.hpp"
 #include "oneapi/dal/table/row_accessor.hpp"
 #include "oneapi/dal/detail/profiler.hpp"
+#include "oneapi/dal/backend/primitives/reduction.hpp"
 #include "oneapi/dal/algo/decision_forest/backend/gpu/train_helpers.hpp"
 
 #ifdef ONEDAL_DATA_PARALLEL
@@ -33,9 +34,9 @@ namespace pr = dal::backend::primitives;
 using alloc = sycl::usm::alloc;
 using address = sycl::access::address_space;
 
-using sycl::ext::oneapi::plus;
-using sycl::ext::oneapi::minimum;
-using sycl::ext::oneapi::maximum;
+using sycl::plus;
+using sycl::minimum;
+using sycl::maximum;
 
 template <typename T>
 using enable_if_float_t = std::enable_if_t<detail::is_valid_float_v<T>>;
@@ -236,6 +237,28 @@ void train_kernel_hist_impl<Float, Bin, Index, Task>::init_params(train_context_
 
     if (ctx.is_weighted_) {
         weights_nd_ = pr::table2ndarray_1d<Float>(queue_, weights, alloc::device);
+    }
+
+    const Float min_weight_fraction =
+        static_cast<Float>(desc.get_min_weight_fraction_in_leaf_node());
+    if (min_weight_fraction > Float(0)) {
+        if (ctx.is_weighted_) {
+            Float total_weight =
+                pr::reduce_1d(queue_, weights_nd_, pr::sum<Float>{}, pr::identity<Float>{});
+            if (ctx.distr_mode_) {
+                {
+                    ONEDAL_PROFILER_TASK(allreduce_total_weight);
+                    comm_.allreduce(total_weight).wait();
+                }
+            }
+            ctx.min_weight_leaf_ = min_weight_fraction * total_weight;
+        }
+        else {
+            const Index min_obs_from_weight =
+                static_cast<Index>(std::ceil(min_weight_fraction * Float(ctx.row_total_count_)));
+            ctx.min_observations_in_leaf_node_ =
+                std::max(ctx.min_observations_in_leaf_node_, min_obs_from_weight);
+        }
     }
 
     response_host_ = response_nd_.to_host(queue_);
@@ -486,12 +509,10 @@ train_kernel_hist_impl<Float, Bin, Index, Task>::gen_feature_list(
 
     de::check_mul_overflow((node_count + 1), ctx.selected_ftr_count_);
 
-    auto selected_features_com =
-        pr::ndarray<Index, 1>::empty(queue_,
-                                     { node_count * ctx.selected_ftr_count_ },
-                                     alloc::shared);
+    auto selected_features_host =
+        pr::ndarray<Index, 1>::empty({ node_count * ctx.selected_ftr_count_ });
 
-    auto selected_features_host_ptr = selected_features_com.get_mutable_data();
+    auto selected_features_host_ptr = selected_features_host.get_mutable_data();
 
     if (ctx.selected_ftr_count_ != ctx.column_count_) {
         for (Index node = 0; node < node_count; ++node) {
@@ -511,7 +532,15 @@ train_kernel_hist_impl<Float, Bin, Index, Task>::gen_feature_list(
         }
     }
 
-    return std::tuple{ selected_features_com, sycl::event() };
+    auto selected_features_com =
+        pr::ndarray<Index, 1>::empty(queue_,
+                                     { node_count * ctx.selected_ftr_count_ },
+                                     alloc::device);
+    auto copy_event = selected_features_com.assign_from_host(queue_,
+                                                             selected_features_host_ptr,
+                                                             selected_features_host.get_count());
+
+    return std::tuple{ selected_features_com, copy_event };
 }
 
 template <typename Float, typename Bin, typename Index, typename Task>
@@ -527,10 +556,8 @@ train_kernel_hist_impl<Float, Bin, Index, Task>::gen_random_thresholds(
 
     auto node_vs_tree_map_list_host = node_vs_tree_map.to_host(queue_);
 
-    auto random_bins_com = pr::ndarray<Float, 1>::empty(queue_,
-                                                        { node_count * ctx.selected_ftr_count_ },
-                                                        alloc::shared);
-    auto random_bins_host_ptr = random_bins_com.get_mutable_data();
+    auto random_bins_host = pr::ndarray<Float, 1>::empty({ node_count * ctx.selected_ftr_count_ });
+    auto random_bins_host_ptr = random_bins_host.get_mutable_data();
 
     // Generate random bins for selected features
     pr::uniform<Float>(ctx.selected_ftr_count_ * node_count,
@@ -539,7 +566,14 @@ train_kernel_hist_impl<Float, Bin, Index, Task>::gen_random_thresholds(
                        0.0f,
                        1.0f);
 
-    return std::tuple{ random_bins_com, sycl::event() };
+    auto random_bins_com = pr::ndarray<Float, 1>::empty(queue_,
+                                                        { node_count * ctx.selected_ftr_count_ },
+                                                        alloc::device);
+    auto copy_event = random_bins_com.assign_from_host(queue_,
+                                                       random_bins_host_ptr,
+                                                       random_bins_host.get_count());
+
+    return std::tuple{ random_bins_com, copy_event };
 };
 
 template <typename Float, typename Index, typename Task>
@@ -549,13 +583,15 @@ struct kernel_context {
               index_max_(ctx.index_max_),
               min_observations_in_leaf_node_(ctx.min_observations_in_leaf_node_),
               class_count_(ctx.class_count_),
-              impurity_threshold_(ctx.impurity_threshold_) {}
+              impurity_threshold_(ctx.impurity_threshold_),
+              is_weighted_(ctx.is_weighted_) {}
 
     Float float_min_;
     Index index_max_;
     Index min_observations_in_leaf_node_;
     Index class_count_;
     Float impurity_threshold_;
+    bool is_weighted_;
 };
 
 template <typename T, typename Index = std::size_t>
@@ -638,6 +674,7 @@ inline void compute_hist_for_node(
     Index ind_start,
     Index ind_end,
     const Float* response_ptr,
+    const Float* weight_ptr,
     Index* node_ptr,
     const Index* node_tree_order_ptr,
     typename task_types<Float, Index, task::classification>::hist_type_t* local_buf_ptr,
@@ -664,16 +701,23 @@ inline void compute_hist_for_node(
     Float* node_imp_ptr = imp_list_ptr.imp_list_ptr_ + node_id * impl_const_t::node_imp_prop_count_;
     const Index row_count = node_ptr[impl_const_t::ind_lrc];
 
+    Float prv_weight = Float(0);
     for (Index i = ind_start; i < ind_end; ++i) {
         Index id = node_tree_order_ptr[i];
         add_val_to_hist<Float, Index>(prv_hist_ptr, response_ptr[id]);
+        if (ctx.is_weighted_) {
+            prv_weight += weight_ptr[id];
+        }
     }
 
     for (Index cls_idx = 0; cls_idx < ctx.class_count_; ++cls_idx) {
         bk::atomic_global_add(node_histogram_ptr + cls_idx, prv_hist_ptr[cls_idx]);
     }
+    if (ctx.is_weighted_) {
+        bk::atomic_global_add(imp_list_ptr.node_weight_list_ptr_ + node_id, prv_weight);
+    }
 
-    item.barrier(sycl::access::fence_space::local_space);
+    sycl::group_barrier(item.get_group());
 
     Float imp = Float(1);
     Float div = Float(1) / (Float(row_count) * row_count);
@@ -693,6 +737,10 @@ inline void compute_hist_for_node(
 
     node_ptr[5] = win_cls;
     node_imp_ptr[0] = sycl::max(imp, Float(0));
+
+    if (!ctx.is_weighted_) {
+        imp_list_ptr.node_weight_list_ptr_[node_id] = Float(row_count);
+    }
 }
 
 // regression compute_hist_for_node
@@ -702,6 +750,7 @@ inline void compute_hist_for_node(
     Index ind_start,
     Index ind_end,
     const Float* response_ptr,
+    const Float* weight_ptr,
     Index* node_ptr,
     const Index* node_tree_order_ptr,
     typename task_types<Float, Index, task::regression>::hist_type_t* local_buf_ptr,
@@ -716,12 +765,17 @@ inline void compute_hist_for_node(
     const Index local_size = item.get_local_range()[0];
 
     Float* node_imp_ptr = imp_list_ptr.imp_list_ptr_ + node_id * impl_const_t::node_imp_prop_count_;
+    const Index row_count = node_ptr[impl_const_t::ind_lrc];
     constexpr Index hist_prop_count = impl_const_t::hist_prop_count_;
     hist_type_t prv_hist[hist_prop_count] = { 0 };
 
+    Float prv_weight = Float(0);
     for (Index i = ind_start; i < ind_end; ++i) {
         Index id = node_tree_order_ptr[i];
         add_val_to_hist<Float, Index>(prv_hist, response_ptr[id]);
+        if (ctx.is_weighted_) {
+            prv_weight += weight_ptr[id];
+        }
     }
 
     hist_type_t* local_h_ptr = local_buf_ptr + local_id * hist_prop_count;
@@ -731,16 +785,22 @@ inline void compute_hist_for_node(
     local_h_ptr[2] = prv_hist[2];
 
     for (Index offset = local_size / 2; offset > 0; offset >>= 1) {
-        item.barrier(sycl::access::fence_space::local_space);
+        sycl::group_barrier(item.get_group());
         if (local_id < offset) {
             hist_type_t* h_ptr = local_buf_ptr + (local_id + offset) * hist_prop_count;
             merge_stat(local_h_ptr, h_ptr, hist_prop_count);
         }
     }
 
+    const Float node_weight =
+        ctx.is_weighted_
+            ? sycl::reduce_over_group(item.get_group(), prv_weight, sycl::plus<Float>())
+            : Float(row_count);
+
     if (local_id == 0) {
         node_imp_ptr[0] = local_h_ptr[1]; // store mean
         node_imp_ptr[1] = local_h_ptr[2]; // store sum2cent
+        imp_list_ptr.node_weight_list_ptr_[node_id] = node_weight;
     }
 }
 
@@ -805,6 +865,7 @@ template <typename Float, typename Bin, typename Index, typename Task>
 sycl::event train_kernel_hist_impl<Float, Bin, Index, Task>::compute_initial_histogram_local(
     const train_context_t& ctx,
     const pr::ndarray<Float, 1>& response,
+    const pr::ndarray<Float, 1>& weights,
     const pr::ndarray<Index, 1>& tree_order,
     pr::ndarray<Index, 1>& node_list,
     imp_data_t& imp_data_list,
@@ -820,6 +881,7 @@ sycl::event train_kernel_hist_impl<Float, Bin, Index, Task>::compute_initial_his
     }
 
     const Float* response_ptr = response.get_data();
+    const Float* weight_ptr = weights.get_data();
     const Index* tree_order_ptr = tree_order.get_data();
     Index* node_list_ptr = node_list.get_mutable_data();
 
@@ -830,6 +892,10 @@ sycl::event train_kernel_hist_impl<Float, Bin, Index, Task>::compute_initial_his
     sycl::event fill_event = {};
     if constexpr (std::is_same_v<Task, task::classification>) {
         fill_event = imp_data_list.class_hist_list_.fill(queue_, 0, deps);
+    }
+    sycl::event weight_fill_event = {};
+    if (ctx.is_weighted_) {
+        weight_fill_event = imp_data_list.node_weight_list_.fill(queue_, 0, deps);
     }
 
     imp_data_list_ptr_mutable<Float, Index, Task> imp_list_ptr(imp_data_list);
@@ -856,6 +922,7 @@ sycl::event train_kernel_hist_impl<Float, Bin, Index, Task>::compute_initial_his
     auto event = queue_.submit([&](sycl::handler& cgh) {
         cgh.depends_on(deps);
         cgh.depends_on(fill_event);
+        cgh.depends_on(weight_fill_event);
         // local_buf is used for regression only, but need to be present for classification also
         local_accessor_rw_t<hist_type_t> local_buf(local_buf_size, cgh);
         cgh.parallel_for(nd_range, [=](sycl::nd_item<2> item) {
@@ -884,6 +951,7 @@ sycl::event train_kernel_hist_impl<Float, Bin, Index, Task>::compute_initial_his
                                                           ind_start,
                                                           ind_end,
                                                           response_ptr,
+                                                          weight_ptr,
                                                           node_ptr,
                                                           node_tree_order_ptr,
                                                           local_buf_ptr,
@@ -896,6 +964,7 @@ sycl::event train_kernel_hist_impl<Float, Bin, Index, Task>::compute_initial_his
                                                            ind_start,
                                                            ind_end,
                                                            response_ptr,
+                                                           weight_ptr,
                                                            node_ptr,
                                                            node_tree_order_ptr,
                                                            local_buf_ptr,
@@ -963,7 +1032,7 @@ sycl::event train_kernel_hist_impl<Float, Bin, Index, Task>::compute_initial_sum
             local_buf_ptr[local_id] = sum;
 
             for (Index offset = local_size / 2; offset > 0; offset >>= 1) {
-                item.barrier(sycl::access::fence_space::local_space);
+                sycl::group_barrier(item.get_group());
                 if (local_id < offset) {
                     local_buf_ptr[local_id] += local_buf_ptr[local_id + offset];
                 }
@@ -1039,7 +1108,7 @@ sycl::event train_kernel_hist_impl<Float, Bin, Index, Task>::compute_initial_sum
             local_buf_ptr[local_id] = sum2cent;
 
             for (Index offset = local_size / 2; offset > 0; offset >>= 1) {
-                item.barrier(sycl::access::fence_space::local_space);
+                sycl::group_barrier(item.get_group());
                 if (local_id < offset) {
                     local_buf_ptr[local_id] += local_buf_ptr[local_id + offset];
                 }
@@ -1098,6 +1167,7 @@ template <typename Float, typename Bin, typename Index, typename Task>
 sycl::event train_kernel_hist_impl<Float, Bin, Index, Task>::compute_initial_histogram(
     const train_context_t& ctx,
     const pr::ndarray<Float, 1>& response,
+    const pr::ndarray<Float, 1>& weights,
     const pr::ndarray<Index, 1>& tree_order,
     pr::ndarray<Index, 1>& node_list,
     imp_data_t& imp_data_list,
@@ -1120,6 +1190,7 @@ sycl::event train_kernel_hist_impl<Float, Bin, Index, Task>::compute_initial_his
         if constexpr (std::is_same_v<Task, task::classification>) {
             last_event = compute_initial_histogram_local(ctx,
                                                          response,
+                                                         weights,
                                                          tree_order,
                                                          node_list,
                                                          imp_data_list,
@@ -1175,6 +1246,7 @@ sycl::event train_kernel_hist_impl<Float, Bin, Index, Task>::compute_initial_his
     else {
         last_event = compute_initial_histogram_local(ctx,
                                                      response,
+                                                     weights,
                                                      tree_order,
                                                      node_list,
                                                      imp_data_list,
@@ -1228,6 +1300,7 @@ sycl::event train_kernel_hist_impl<Float, Bin, Index, Task>::compute_best_split(
                                                     ctx,
                                                     data,
                                                     response,
+                                                    weights,
                                                     tree_order,
                                                     selected_ftr_list,
                                                     random_bins_com,
@@ -1266,6 +1339,11 @@ static void do_node_imp_split(const imp_data_list_ptr<Float, Index, Task>& imp_l
                               Index node_id,
                               Index new_left_node_pos) {
     using impl_const_t = impl_const<Index, Task>;
+
+    const Float parent_weight = imp_list_ptr.node_weight_list_ptr_[node_id];
+    const Float left_weight = left_imp_list_ptr.node_weight_list_ptr_[node_id];
+    imp_list_ptr_new.node_weight_list_ptr_[new_left_node_pos] = left_weight;
+    imp_list_ptr_new.node_weight_list_ptr_[new_left_node_pos + 1] = parent_weight - left_weight;
 
     if constexpr (std::is_same_v<Task, task::classification>) {
         // assign class hist and compute winner for new nodes
@@ -1834,10 +1912,34 @@ train_result<Task> train_kernel_hist_impl<Float, Bin, Index, Task>::operator()(
 
     pr::ndarray<Float, 1> node_imp_decrease_list;
     if (ctx.distr_mode_) {
-        std::int64_t skip_value =
-            comm_.get_rank() * ctx.tree_count_ * ctx.selected_row_total_count_;
-        skip_value += comm_.get_rank() * ctx.selected_ftr_count_ * ctx.tree_count_ * 2;
-        engine_gpu.skip_ahead(skip_value);
+        // All ranks share the seed, so each rank skips past the draws of the lower ranks.
+        // Upper bound on the draws per tree:
+        //   bootstrap: one per selected row
+        //   splits:    `selected_ftr_count` features plus as many thresholds per node,
+        //              and a tree has at most `2 * selected_row_count` nodes
+        //   MDA:       per column, a shuffle of the OOB rows with two draws per row
+        const std::int64_t selected_row_count = ctx.selected_row_total_count_;
+        const std::int64_t bootstrap_values = selected_row_count;
+
+        const std::int64_t max_node_count = 2 * selected_row_count;
+        const std::int64_t split_values_per_node = 2 * std::int64_t(ctx.selected_ftr_count_);
+        de::check_mul_overflow(split_values_per_node, max_node_count);
+        const std::int64_t split_values = split_values_per_node * max_node_count;
+
+        de::check_sum_overflow(bootstrap_values, split_values);
+        std::int64_t values_per_tree = bootstrap_values + split_values;
+        if (ctx.mda_required_) {
+            const std::int64_t max_oob_row_count = ctx.row_total_count_;
+            const std::int64_t mda_values_per_column = 2 * max_oob_row_count;
+            de::check_mul_overflow(mda_values_per_column, std::int64_t(ctx.column_count_));
+            const std::int64_t mda_values = mda_values_per_column * ctx.column_count_;
+            de::check_sum_overflow(values_per_tree, mda_values);
+            values_per_tree += mda_values;
+        }
+        de::check_mul_overflow(values_per_tree, std::int64_t(ctx.tree_count_));
+        const std::int64_t values_per_rank = values_per_tree * ctx.tree_count_;
+        de::check_mul_overflow(values_per_rank, comm_.get_rank() + 1);
+        engine_gpu.skip_ahead(comm_.get_rank() * values_per_rank);
     }
 
     sycl::event last_event;
@@ -1895,6 +1997,7 @@ train_result<Task> train_kernel_hist_impl<Float, Bin, Index, Task>::operator()(
 
         last_event = compute_initial_histogram(ctx,
                                                response_nd_,
+                                               weights_nd_,
                                                tree_order_lev_,
                                                level_node_lists[0],
                                                imp_data_holder.get_mutable_data(0),
@@ -1918,13 +2021,11 @@ train_result<Task> train_kernel_hist_impl<Float, Bin, Index, Task>::operator()(
             auto node_list = level_node_lists[level];
             imp_data_t left_child_imp_data(queue_, ctx, node_count);
 
-            auto [selected_features_com, event] =
+            auto [selected_features_com, ftr_list_event] =
                 gen_feature_list(ctx, node_count, node_vs_tree_map_list, engine_gpu);
-            event.wait_and_throw();
 
             auto [random_bins_com, gen_bins_event] =
                 gen_random_thresholds(ctx, node_count, node_vs_tree_map_list, engine_gpu);
-            gen_bins_event.wait_and_throw();
 
             if (ctx.mdi_required_) {
                 node_imp_decrease_list =
@@ -1944,7 +2045,7 @@ train_result<Task> train_kernel_hist_impl<Float, Bin, Index, Task>::operator()(
                                             node_imp_decrease_list,
                                             ctx.mdi_required_,
                                             node_count,
-                                            { last_event });
+                                            { last_event, ftr_list_event, gen_bins_event });
             last_event.wait_and_throw();
 
             tree_level_record_t level_record(queue_,

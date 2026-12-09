@@ -14,36 +14,20 @@
 # limitations under the License.
 #===============================================================================
 
+load(
+    "@onedal//dev/bazel:utils.bzl",
+    "sets",
+    "utils",
+)
 load("@rules_cc//cc/common:cc_common.bzl", "cc_common")
 load("@rules_cc//cc/common:cc_info.bzl", "CcInfo")
-
-load("@onedal//dev/bazel:utils.bzl",
-    "utils",
-    "paths",
-    "sets",
-)
 
 _ModuleInfo = provider(
     fields = [
         "compilation_context",
         "tagged_linking_contexts",
-    ]
+    ],
 )
-
-_EnvInfo = provider(
-    fields = [
-        "var",
-        "value",
-    ]
-)
-
-def _collect_env(deps):
-    env_dict = {}
-    for dep in deps:
-        if _EnvInfo in dep:
-            env_info = dep[_EnvInfo]
-            env_dict[env_info.var] = env_info.value
-    return env_dict;
 
 def _collect_compilation_contexts(deps):
     dep_compilation_contexts = []
@@ -54,9 +38,9 @@ def _collect_compilation_contexts(deps):
     return dep_compilation_contexts
 
 def _merge_compilation_contexts(compilation_contexts):
-    cc_infos = [CcInfo(compilation_context=x) for x in compilation_contexts]
+    cc_infos = [CcInfo(compilation_context = x) for x in compilation_contexts]
     return cc_common.merge_cc_infos(
-        direct_cc_infos = cc_infos
+        direct_cc_infos = cc_infos,
     ).compilation_context
 
 def _collect_and_merge_compilation_contexts(deps):
@@ -71,8 +55,7 @@ def _create_tagged_linking_context(tag, linking_context):
     )
 
 def _collect_tagged_linking_contexts(deps):
-    # TODO: Merge linking contexts with the same tag to minimize amount
-    #       of linking contexts need to be collected by the modules
+    # TODO: merge linking contexts with the same tag, so modules collect fewer of them.
     dep_tagged_linking_contexts = []
     for dep in deps:
         if _ModuleInfo in dep:
@@ -100,6 +83,15 @@ def _collect_and_filter_linking_contexts(deps, tags):
     linking_contexts = _filter_tagged_linking_contexts(tagged_linking_contexts, tags)
     return linking_contexts
 
+# Import libraries Bazel takes for static archives. Archived into onedal_core.lib they warn
+# LNK4006 and ship TBB descriptors Make does not; consumers link TBB themselves.
+_WINDOWS_IMPORT_LIBRARIES = [
+    "tbb12.lib",
+    "tbb12_debug.lib",
+    "tbbmalloc.lib",
+    "tbbmalloc_debug.lib",
+]
+
 def _unpack_linking_contexts(linking_contexts):
     link_flags = []
     objects = []
@@ -109,10 +101,13 @@ def _unpack_linking_contexts(linking_contexts):
     libs_to_link = []
     dynamic_libs_to_link = []
     static_libs_to_link = []
-    # IMPORTANT: We need to preserve order of objects when
-    #            iterate over linking contexts
+    additional_inputs = []
+
+    # The object order must follow the linking contexts.
     for linking_context in linking_contexts:
         for linker_input in linking_context.linker_inputs.to_list():
+            # Files that `user_link_flags` name reach the link only through `additional_inputs`.
+            additional_inputs.append(depset(linker_input.additional_inputs))
             for lib_to_link in linker_input.libraries:
                 if lib_to_link.objects:
                     objects += lib_to_link.objects
@@ -123,10 +118,16 @@ def _unpack_linking_contexts(linking_contexts):
                     dynamic_libs_to_link.append(lib_to_link)
                     dynamic_libs.append(lib_to_link.dynamic_library)
                 elif lib_to_link.static_library or lib_to_link.pic_static_library:
+                    static_lib = (lib_to_link.static_library or
+                                  lib_to_link.pic_static_library)
                     libs_to_link.append(lib_to_link)
-                    static_libs_to_link.append(lib_to_link)
-                    static_libs.append(lib_to_link.static_library or
-                                       lib_to_link.pic_static_library)
+                    if static_lib.basename in _WINDOWS_IMPORT_LIBRARIES:
+                        # Link it, propagate it, but keep it out of
+                        # `static_libraries` so the archive merge never sees it.
+                        dynamic_libs_to_link.append(lib_to_link)
+                    else:
+                        static_libs_to_link.append(lib_to_link)
+                        static_libs.append(static_lib)
             link_flags += linker_input.user_link_flags
     return struct(
         pic_objects = depset(pic_objects).to_list(),
@@ -137,6 +138,7 @@ def _unpack_linking_contexts(linking_contexts):
         static_libraries_to_link = static_libs_to_link,
         libraries_to_link = libs_to_link,
         user_link_flags = utils.unique(link_flags),
+        additional_inputs = depset(transitive = additional_inputs).to_list(),
     )
 
 def _override_tags(tagged_linking_contexts, tag):
@@ -150,8 +152,6 @@ def _override_tags(tagged_linking_contexts, tag):
 
 common = struct(
     ModuleInfo = _ModuleInfo,
-    EnvInfo = _EnvInfo,
-    collect_env = _collect_env,
     collect_compilation_contexts = _collect_compilation_contexts,
     merge_compilation_contexts = _merge_compilation_contexts,
     collect_and_merge_compilation_contexts = _collect_and_merge_compilation_contexts,

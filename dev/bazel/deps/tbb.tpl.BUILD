@@ -16,6 +16,20 @@ cc_library(
     ],
 )
 
+filegroup(
+    name = "tbb_runtime",
+    srcs = glob([
+        "lib/libtbb.so*",
+        "lib/libtbbmalloc.so*",
+    ], allow_empty = True),
+)
+
+# Empty on Linux, where the `.so` in `tbb_runtime` is also what consumers link against.
+filegroup(
+    name = "tbb_import_libs",
+    srcs = [],
+)
+
 cc_library(
     name = "tbbmalloc_binary",
     srcs = [

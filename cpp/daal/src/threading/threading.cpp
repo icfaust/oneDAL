@@ -22,14 +22,15 @@
 */
 
 #include "src/threading/threading.h"
+#include "src/threading/zip_iterator.h"
 #include "services/daal_memory.h"
-#include "src/algorithms/service_qsort.h"
 
 #define TBB_PREVIEW_GLOBAL_CONTROL 1
 #define TBB_PREVIEW_TASK_ARENA     1
 
-#include <algorithm> // std::min
-#include <stdlib.h>  // malloc and free
+#include <algorithm> // std::min, std::sort
+#include <cstddef>
+#include <stdlib.h> // malloc and free
 #include <tbb/tbb.h>
 #include <tbb/spin_mutex.h>
 #include <tbb/scalable_allocator.h>
@@ -46,7 +47,9 @@
 #endif
 
 #if defined(_WIN32) || defined(_WIN64)
-    #define NOMINMAX
+    #ifndef NOMINMAX
+        #define NOMINMAX
+    #endif
     #include <windows.h>
 #endif
 
@@ -122,33 +125,11 @@ DAAL_EXPORT size_t _setNumberOfThreads(const size_t numThreads, void ** globalCo
     return 1;
 }
 
-DAAL_EXPORT void _daal_threader_for(int n, int reserved, const void * a, daal::functype func)
+DAAL_EXPORT void _daal_threader_for(int64_t n, int64_t grain_size, const void * a, daal::functype func)
 {
     if (daal::threader_env()->getNumberOfThreads() > 1)
     {
-        tbb::parallel_for(tbb::blocked_range<int>(0, n, 1), [&](tbb::blocked_range<int> r) {
-            int i;
-            for (i = r.begin(); i < r.end(); i++)
-            {
-                func(i, a);
-            }
-        });
-    }
-    else
-    {
-        int i;
-        for (i = 0; i < n; i++)
-        {
-            func(i, a);
-        }
-    }
-}
-
-DAAL_EXPORT void _daal_threader_for_int64(int64_t n, const void * a, daal::functype_int64 func)
-{
-    if (daal::threader_env()->getNumberOfThreads() > 1)
-    {
-        tbb::parallel_for(tbb::blocked_range<int64_t>(0, n, 1), [&](tbb::blocked_range<int64_t> r) {
+        tbb::parallel_for(tbb::blocked_range<int64_t>(0, n, grain_size), [&](tbb::blocked_range<int64_t> r) {
             int64_t i;
             for (i = r.begin(); i < r.end(); i++)
             {
@@ -166,27 +147,14 @@ DAAL_EXPORT void _daal_threader_for_int64(int64_t n, const void * a, daal::funct
     }
 }
 
-DAAL_EXPORT void _daal_threader_for_blocked_size(size_t n, size_t block, const void * a, daal::functype_blocked_size func)
-{
-    if (daal::threader_env()->getNumberOfThreads() > 1)
-    {
-        tbb::parallel_for(tbb::blocked_range<size_t>(0ul, n, block),
-                          [=](tbb::blocked_range<size_t> r) -> void { return func(r.begin(), r.end(), a); });
-    }
-    else
-    {
-        func(0ul, n, a);
-    }
-}
-
-DAAL_EXPORT void _daal_threader_for_simple(int n, int reserved, const void * a, daal::functype func)
+DAAL_EXPORT void _daal_threader_for_simple(int64_t n, int64_t grain_size, const void * a, daal::functype func)
 {
     if (daal::threader_env()->getNumberOfThreads() > 1)
     {
         tbb::parallel_for(
-            tbb::blocked_range<int>(0, n, 1),
-            [&](tbb::blocked_range<int> r) {
-                int i;
+            tbb::blocked_range<int64_t>(0, n, grain_size),
+            [&](tbb::blocked_range<int64_t> r) {
+                int64_t i;
                 for (i = r.begin(); i < r.end(); i++)
                 {
                     func(i, a);
@@ -196,7 +164,7 @@ DAAL_EXPORT void _daal_threader_for_simple(int n, int reserved, const void * a, 
     }
     else
     {
-        int i;
+        int64_t i;
         for (i = 0; i < n; i++)
         {
             func(i, a);
@@ -204,12 +172,55 @@ DAAL_EXPORT void _daal_threader_for_simple(int n, int reserved, const void * a, 
     }
 }
 
-DAAL_EXPORT void _daal_threader_for_int32ptr(const int * begin, const int * end, const void * a, daal::functype_int32ptr func)
+DAAL_EXPORT void _daal_threader_for_int32(int n, int grain_size, const void * a, daal::functype_int32 func)
 {
     if (daal::threader_env()->getNumberOfThreads() > 1)
     {
-        tbb::parallel_for(tbb::blocked_range<const int *>(begin, end, 1), [&](tbb::blocked_range<const int *> r) {
-            const int * i;
+        tbb::parallel_for(tbb::blocked_range<int>(0, n, grain_size), [&](tbb::blocked_range<int> r) {
+            for (int i = r.begin(); i < r.end(); i++)
+            {
+                func(i, a);
+            }
+        });
+    }
+    else
+    {
+        for (int i = 0; i < n; i++)
+        {
+            func(i, a);
+        }
+    }
+}
+
+DAAL_EXPORT void _daal_threader_for_simple_int32(int n, int grain_size, const void * a, daal::functype_int32 func)
+{
+    if (daal::threader_env()->getNumberOfThreads() > 1)
+    {
+        tbb::parallel_for(
+            tbb::blocked_range<int>(0, n, grain_size),
+            [&](tbb::blocked_range<int> r) {
+                for (int i = r.begin(); i < r.end(); i++)
+                {
+                    func(i, a);
+                }
+            },
+            tbb::simple_partitioner {});
+    }
+    else
+    {
+        for (int i = 0; i < n; i++)
+        {
+            func(i, a);
+        }
+    }
+}
+
+DAAL_EXPORT void _daal_threader_for_int64ptr(const int64_t * begin, const int64_t * end, const void * a, daal::functype_int64ptr func)
+{
+    if (daal::threader_env()->getNumberOfThreads() > 1)
+    {
+        tbb::parallel_for(tbb::blocked_range<const int64_t *>(begin, end, 1), [&](tbb::blocked_range<const int64_t *> r) {
+            const int64_t * i;
             for (i = r.begin(); i != r.end(); i++)
             {
                 func(i, a);
@@ -218,7 +229,7 @@ DAAL_EXPORT void _daal_threader_for_int32ptr(const int * begin, const int * end,
     }
     else
     {
-        const int * i;
+        const int64_t * i;
         for (i = begin; i != end; ++i)
         {
             func(i, a);
@@ -280,21 +291,21 @@ DAAL_EXPORT int64_t _daal_parallel_reduce_int32ptr_int64_simple(const int32_t * 
     }
 }
 
-DAAL_EXPORT void _daal_static_threader_for(size_t n, const void * a, daal::functype_static func)
+DAAL_EXPORT void _daal_static_threader_for(int64_t n, const void * a, daal::functype_static func)
 {
-    const size_t nthreads = std::min(daal::threader_env()->getNumberOfThreads(), static_cast<size_t>(_daal_threader_get_max_threads()));
+    const int64_t nthreads = std::min(daal::threader_env()->getNumberOfThreads(), static_cast<size_t>(_daal_threader_get_max_threads()));
     if (nthreads > 1)
     {
-        const size_t nblocks_per_thread = n / nthreads + !!(n % nthreads);
+        const int64_t nblocks_per_thread = n / nthreads + !!(n % nthreads);
 
         tbb::parallel_for(
-            tbb::blocked_range<size_t>(0, nthreads, 1),
-            [&](tbb::blocked_range<size_t> r) {
-                const size_t tid   = r.begin();
-                const size_t begin = tid * nblocks_per_thread;
-                const size_t end   = n < begin + nblocks_per_thread ? n : begin + nblocks_per_thread;
+            tbb::blocked_range<int64_t>(0, nthreads, 1),
+            [&](tbb::blocked_range<int64_t> r) {
+                const int64_t tid   = r.begin();
+                const int64_t begin = tid * nblocks_per_thread;
+                const int64_t end   = n < begin + nblocks_per_thread ? n : begin + nblocks_per_thread;
 
-                for (size_t i = begin; i < end; ++i)
+                for (int64_t i = begin; i < end; ++i)
                 {
                     func(i, tid, a);
                 }
@@ -303,23 +314,34 @@ DAAL_EXPORT void _daal_static_threader_for(size_t n, const void * a, daal::funct
     }
     else
     {
-        for (size_t i = 0; i < n; i++)
+        for (int64_t i = 0; i < n; i++)
         {
             func(i, 0, a);
         }
     }
 }
 
-template <typename F>
-DAAL_EXPORT void _daal_parallel_sort_template(F * begin_p, F * end_p)
+// Below this size std::sort beats tbb::parallel_sort.
+constexpr std::int64_t parallelSortMinSize = 4096;
+
+// tbb::parallel_sort is used only for large arrays outside parallel regions.
+// Inside a parallel region it gains nothing and its overhead makes it slower than std::sort.
+inline bool useParallelSort(std::int64_t n)
 {
-    if (daal::threader_env()->getNumberOfThreads() > 1)
+    return n >= parallelSortMinSize && daal::threader_env()->getNumberOfThreads() > 1 && !_daal_is_in_parallel();
+}
+
+template <typename F, typename Compare = std::less<F> >
+DAAL_EXPORT void _daal_parallel_sort_template(F * begin_p, F * end_p, Compare comp = Compare())
+{
+    if (useParallelSort(end_p - begin_p))
     {
-        tbb::parallel_sort(begin_p, end_p);
+        // Isolated so that the calling thread does not pick up unrelated outer tasks while it waits.
+        tbb::this_task_arena::isolate([&]() { tbb::parallel_sort(begin_p, end_p, comp); });
     }
     else
     {
-        daal::algorithms::internal::qSort<F>(end_p - begin_p, begin_p);
+        std::sort(begin_p, end_p, comp);
     }
 }
 
@@ -331,17 +353,82 @@ DAAL_EXPORT void _daal_parallel_sort_template(F * begin_p, F * end_p)
 
 DAAL_PARALLEL_SORT_IMPL(int, int32)
 DAAL_PARALLEL_SORT_IMPL(size_t, uint64)
-DAAL_PARALLEL_SORT_IMPL(daal::IdxValType<int>, pair_int32_uint64)
-DAAL_PARALLEL_SORT_IMPL(daal::IdxValType<float>, pair_fp32_uint64)
-DAAL_PARALLEL_SORT_IMPL(daal::IdxValType<double>, pair_fp64_uint64)
+DAAL_PARALLEL_SORT_IMPL(float, fp32)
+DAAL_PARALLEL_SORT_IMPL(double, fp64)
 
 #undef DAAL_PARALLEL_SORT_IMPL
 
-DAAL_EXPORT void _daal_threader_for_blocked(int n, int reserved, const void * a, daal::functype2 func)
+#define DAAL_PARALLEL_PAIR_SORT_IMPL(FPTYPE, INDEXTYPE, NAMESUFFIX)                                       \
+    DAAL_EXPORT void _daal_parallel_sort_pair_##NAMESUFFIX(daal::IdxValType<FPTYPE, INDEXTYPE> * begin_p, \
+                                                           daal::IdxValType<FPTYPE, INDEXTYPE> * end_p)   \
+    {                                                                                                     \
+        _daal_parallel_sort_template(begin_p, end_p);                                                     \
+    }
+
+DAAL_PARALLEL_PAIR_SORT_IMPL(int, size_t, int32_uint64)
+DAAL_PARALLEL_PAIR_SORT_IMPL(float, size_t, fp32_uint64)
+DAAL_PARALLEL_PAIR_SORT_IMPL(double, size_t, fp64_uint64)
+
+#undef DAAL_PARALLEL_PAIR_SORT_IMPL
+
+#define DAAL_PARALLEL_PAIR_SORT_BY_KEY_IMPL(FPTYPE, INDEXTYPE, NAMESUFFIX)                                          \
+    DAAL_EXPORT void _daal_parallel_sort_pair_by_key_##NAMESUFFIX(daal::IdxValType<FPTYPE, INDEXTYPE> * begin_p,    \
+                                                                  daal::IdxValType<FPTYPE, INDEXTYPE> * end_p)      \
+    {                                                                                                               \
+        _daal_parallel_sort_template(begin_p, end_p, [](const auto & a, const auto & b) { return a.key < b.key; }); \
+    }
+
+DAAL_PARALLEL_PAIR_SORT_BY_KEY_IMPL(float, int, fp32_int32)
+DAAL_PARALLEL_PAIR_SORT_BY_KEY_IMPL(double, int, fp64_int32)
+
+#undef DAAL_PARALLEL_PAIR_SORT_BY_KEY_IMPL
+
+// Sorts data[0..n) and permutes every index array the same way.
+template <typename F, typename... I>
+void parallelIndexSort(size_t n, F * data, I *... index)
+{
+    const ZipIterator<F, I...> first(data, index...);
+    const ZipIterator<F, I...> last = first + n;
+    if (useParallelSort(n))
+    {
+        // Isolated for the same reason as in _daal_parallel_sort_template.
+        tbb::this_task_arena::isolate([&]() { tbb::parallel_sort(first, last, ZipKeyLess()); });
+    }
+    else
+    {
+        std::sort(first, last, ZipKeyLess());
+    }
+}
+
+#define DAAL_PARALLEL_INDEX_SORT_IMPL(DATATYPE, INDEXTYPE, NAMESUFFIX)                                    \
+    DAAL_EXPORT void _daal_parallel_index_sort_##NAMESUFFIX(size_t n, DATATYPE * data, INDEXTYPE * index) \
+    {                                                                                                     \
+        parallelIndexSort(n, data, index);                                                                \
+    }
+
+DAAL_PARALLEL_INDEX_SORT_IMPL(float, int, fp32_int32)
+DAAL_PARALLEL_INDEX_SORT_IMPL(double, int, fp64_int32)
+DAAL_PARALLEL_INDEX_SORT_IMPL(size_t, float, uint64_fp32)
+DAAL_PARALLEL_INDEX_SORT_IMPL(size_t, double, uint64_fp64)
+
+#undef DAAL_PARALLEL_INDEX_SORT_IMPL
+
+#define DAAL_PARALLEL_INDEX2_SORT_IMPL(DATATYPE, INDEXTYPE1, INDEXTYPE2, NAMESUFFIX)                                             \
+    DAAL_EXPORT void _daal_parallel_index_sort_##NAMESUFFIX(size_t n, DATATYPE * data, INDEXTYPE1 * index1, INDEXTYPE2 * index2) \
+    {                                                                                                                            \
+        parallelIndexSort(n, data, index1, index2);                                                                              \
+    }
+
+DAAL_PARALLEL_INDEX2_SORT_IMPL(size_t, float, size_t, uint64_fp32_uint64)
+DAAL_PARALLEL_INDEX2_SORT_IMPL(size_t, double, size_t, uint64_fp64_uint64)
+
+#undef DAAL_PARALLEL_INDEX2_SORT_IMPL
+
+DAAL_EXPORT void _daal_threader_for_blocked(int64_t n, int64_t grain_size, const void * a, daal::functype2 func)
 {
     if (daal::threader_env()->getNumberOfThreads() > 1)
     {
-        tbb::parallel_for(tbb::blocked_range<int>(0, n, 1), [&](tbb::blocked_range<int> r) { func(r.begin(), r.end() - r.begin(), a); });
+        tbb::parallel_for(tbb::blocked_range<int64_t>(0, n, grain_size), [&](tbb::blocked_range<int64_t> r) { func(r.begin(), r.end(), a); });
     }
     else
     {
@@ -349,13 +436,25 @@ DAAL_EXPORT void _daal_threader_for_blocked(int n, int reserved, const void * a,
     }
 }
 
-DAAL_EXPORT void _daal_threader_for_optional(int n, int threads_request, const void * a, daal::functype func)
+DAAL_EXPORT void _daal_threader_for_blocked_int32(int n, int grain_size, const void * a, daal::functype2_int32 func)
+{
+    if (daal::threader_env()->getNumberOfThreads() > 1)
+    {
+        tbb::parallel_for(tbb::blocked_range<int>(0, n, grain_size), [&](tbb::blocked_range<int> r) { func(r.begin(), r.end(), a); });
+    }
+    else
+    {
+        func(0, n, a);
+    }
+}
+
+DAAL_EXPORT void _daal_threader_for_optional(int64_t n, int64_t grain_size, const void * a, daal::functype func)
 {
     if (daal::threader_env()->getNumberOfThreads() > 1)
     {
         if (_daal_is_in_parallel())
         {
-            int i;
+            int64_t i;
             for (i = 0; i < n; i++)
             {
                 func(i, a);
@@ -363,24 +462,46 @@ DAAL_EXPORT void _daal_threader_for_optional(int n, int threads_request, const v
         }
         else
         {
-            _daal_threader_for(n, threads_request, a, func);
+            _daal_threader_for(n, grain_size, a, func);
         }
     }
     else
     {
-        _daal_threader_for(n, threads_request, a, func);
+        _daal_threader_for(n, grain_size, a, func);
     }
 }
 
-DAAL_EXPORT void _daal_threader_for_break(int n, int threads_request, const void * a, daal::functype_break func)
+DAAL_EXPORT void _daal_threader_for_optional_int32(int n, int grain_size, const void * a, daal::functype_int32 func)
+{
+    if (daal::threader_env()->getNumberOfThreads() > 1)
+    {
+        if (_daal_is_in_parallel())
+        {
+            for (int i = 0; i < n; i++)
+            {
+                func(i, a);
+            }
+        }
+        else
+        {
+            _daal_threader_for_int32(n, grain_size, a, func);
+        }
+    }
+    else
+    {
+        _daal_threader_for_int32(n, grain_size, a, func);
+    }
+}
+
+DAAL_EXPORT void _daal_threader_for_break(int64_t n, int64_t grain_size, const void * a, daal::functype_break func)
 {
     if (daal::threader_env()->getNumberOfThreads() > 1)
     {
         tbb::task_group_context context;
         tbb::parallel_for(
-            tbb::blocked_range<int>(0, n, 1),
-            [&](tbb::blocked_range<int> r) {
-                int i;
+            tbb::blocked_range<int64_t>(0, n, grain_size),
+            [&](tbb::blocked_range<int64_t> r) {
+                int64_t i;
                 for (i = r.begin(); i < r.end(); ++i)
                 {
                     bool needBreak = false;
@@ -392,8 +513,36 @@ DAAL_EXPORT void _daal_threader_for_break(int n, int threads_request, const void
     }
     else
     {
-        int i;
+        int64_t i;
         for (i = 0; i < n; ++i)
+        {
+            bool needBreak = false;
+            func(i, needBreak, a);
+            if (needBreak) break;
+        }
+    }
+}
+
+DAAL_EXPORT void _daal_threader_for_break_int32(int n, int grain_size, const void * a, daal::functype_break_int32 func)
+{
+    if (daal::threader_env()->getNumberOfThreads() > 1)
+    {
+        tbb::task_group_context context;
+        tbb::parallel_for(
+            tbb::blocked_range<int>(0, n, grain_size),
+            [&](tbb::blocked_range<int> r) {
+                for (int i = r.begin(); i < r.end(); ++i)
+                {
+                    bool needBreak = false;
+                    func(i, needBreak, a);
+                    if (needBreak) context.cancel_group_execution();
+                }
+            },
+            context);
+    }
+    else
+    {
+        for (int i = 0; i < n; ++i)
         {
             bool needBreak = false;
             func(i, needBreak, a);
@@ -445,8 +594,7 @@ DAAL_EXPORT void _daal_parallel_reduce_tls(void * tlsPtr, void * a, daal::tls_re
     size_t n                                    = 0;
     tbb::enumerable_thread_specific<void *> * p = static_cast<tbb::enumerable_thread_specific<void *> *>(tlsPtr);
 
-    for (auto it = p->begin(); it != p->end(); ++it, ++n)
-        ;
+    for (auto it = p->begin(); it != p->end(); ++it, ++n);
     if (n)
     {
         typedef void * mptr;
@@ -490,6 +638,11 @@ DAAL_EXPORT bool _daal_is_in_parallel()
 #else
     return tbb::task::self().state() == tbb::task::executing;
 #endif
+}
+
+DAAL_EXPORT void _daal_threader_isolate(const void * a, daal::functype_isolate func)
+{
+    tbb::this_task_arena::isolate([&]() { func(a); });
 }
 
 DAAL_EXPORT void * _daal_threader_env()

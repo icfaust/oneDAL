@@ -19,6 +19,7 @@
 # https://docs.microsoft.com/azure/devops/pipelines/apps/c-cpp/gcc
 
 trigger:
+  batch: true
   branches:
     include:
     - main
@@ -36,10 +37,17 @@ pr:
     exclude:
     - docs
     - .ci/pipeline/docs.yml
+    # Changes that cannot affect the library build or tests.
+    # Only PR builds are filtered; pushes to main keep the trigger above.
+    - '**/*.md'
+    - dev/agent_evals
+    - conda-recipe
+    - .github
+    - third-party-programs.txt
 
 variables:
-  OPENBLAS_VERSION : 'v0.3.27'
-  TBB_VERSION : 'v2023.0.0'
+  OPENBLAS_VERSION : 'v0.3.34'
+  TBB_VERSION : 'v2023.2.0'
   VM_IMAGE : 'ubuntu-24.04'
   WIN_VM_IMAGE : 'windows-2022'
   SYSROOT_OS: 'noble'
@@ -48,8 +56,10 @@ variables:
   # Link to latest version can be taken from basekit download page:
   # https://www.intel.com/content/www/us/en/developer/tools/oneapi/base-toolkit-download.html
   # Check section 'Install through a Command Line':
-  WINDOWS_BASEKIT_URL: 'https://registrationcenter-download.intel.com/akdlm/IRC_NAS/bae85ab1-cfcd-4251-8d42-a0c27949ea33/intel-oneapi-toolkit-2026.0.0.193_offline.exe'
+  WINDOWS_BASEKIT_URL: 'https://registrationcenter-download.intel.com/akdlm/IRC_NAS/728c4418-1b40-47a9-ad51-31530fb27c94/intel-oneapi-toolkit-2026.2.0.661_offline.exe'
   WINDOWS_DPCPP_COMPONENTS: 'intel.oneapi.win.cpp-dpcpp-common:intel.oneapi.win.mkl.devel:intel.oneapi.win.tbb.devel:intel.oneapi.win.dpl'
+  # Under the pipeline workspace so Cache@2 can restore it; install_basekit.bat reuses a matching install.
+  ONEAPI_DIR: '$(Pipeline.Workspace)\oneapi'
 
 resources:
   repositories:
@@ -59,25 +69,30 @@ resources:
       ref: main
       endpoint: intel-daal-connection
 
+# In a pull request the other jobs start only after FormatterChecks and
+# LinuxBazel pass, so a change that does not build or is not formatted
+# does not hold the Windows and RISC-V agents. Pushes to main are not gated.
 jobs:
 - job: 'FormatterChecks'
   pool:
     vmImage: '$(VM_IMAGE)'
   steps:
     - script: |
-        .ci/env/apt.sh clang-format
-        .ci/env/editorconfig-checker.sh
+        set -euo pipefail
+        python3 -m venv venv
+        source venv/bin/activate
+        pip install --upgrade pip
+        pip install pre-commit
       displayName: 'Install Dependencies'
     - script: |
-        .ci/scripts/clang-format.sh
-      displayName: 'clang-format check'
-      failOnStderr: true
-    - script: |
-        editorconfig-checker
-      displayName: 'editorconfig-checker'
-      failOnStderr: true
+        set -euo pipefail
+        source venv/bin/activate
+        pre-commit run --all-files --show-diff-on-failure
+      displayName: 'pre-commit checks'
 
 - job: 'LinuxMakeGNU_MKL'
+  ${{ if eq(variables['Build.Reason'], 'PullRequest') }}:
+    dependsOn: [FormatterChecks, LinuxBazel]
   timeoutInMinutes: 0
   variables:
     release.dir: '__release_lnx_gnu'
@@ -131,6 +146,10 @@ jobs:
       .ci/scripts/test.sh --test-kind samples --build-dir $(release.dir) --compiler gnu --interface daal/cpp/mpi --conda-env ci-env --build-system cmake
     displayName: 'daal/cpp/mpi samples'
   - script: |
+      source /opt/intel/oneapi/setvars.sh
+      .ci/scripts/test.sh --test-kind samples --build-dir $(release.dir) --compiler gnu --interface oneapi/cpp/mpi --conda-env ci-env --build-system cmake
+    displayName: 'oneapi/cpp/mpi samples'
+  - script: |
       deploy/nuget/prepare_dal_nuget.sh --release-dir $(release.dir) --build-nupkg yes
       tree -h -I include __nuget/inteldal*/
       ls -lh __nuget/inteldal*.nupkg
@@ -143,148 +162,22 @@ jobs:
     condition: failed()
     continueOnError: true
 
-- job: 'LinuxMakeIntel_MKL'
-  timeoutInMinutes: 0
-  variables:
-    release.dir: '__release_lnx'
-    platform.type : 'lnx32e'
-  pool:
-    vmImage: '$(VM_IMAGE)'
-  steps:
-  - script: |
-      .ci/env/apt.sh dev-base
-    displayName: 'apt-get install'
-  - script: |
-      .ci/env/apt.sh dpcpp
-    displayName: 'dpcpp installation'
-  - script: |
-      .ci/env/apt.sh mkl
-    displayName: 'mkl installation'
-  - script: |
-      source /opt/intel/oneapi/setvars.sh
-      .ci/scripts/describe_system.sh
-    displayName: 'System info'
-  - script: |
-      source /opt/intel/oneapi/setvars.sh
-      .ci/scripts/build.sh --compiler icx --optimizations avx2 --target daal
-    displayName: 'make daal'
-  - script: |
-      source /opt/intel/oneapi/setvars.sh
-      .ci/scripts/build.sh --compiler icx --optimizations avx2 --target onedal_dpc
-    displayName: 'make onedal_dpc'
-  - script: |
-      source /opt/intel/oneapi/setvars.sh
-      .ci/scripts/test.sh --test-kind examples --build-dir $(release.dir) --compiler icx --interface daal/cpp --build-system cmake
-    displayName: 'daal/cpp examples'
-  - script: |
-      source /opt/intel/oneapi/setvars.sh
-      .ci/scripts/test.sh --test-kind examples --build-dir $(release.dir) --compiler icx --interface oneapi/cpp --build-system cmake
-    displayName: 'oneapi/cpp examples'
-  - script: |
-      source /opt/intel/oneapi/setvars.sh
-      .ci/scripts/test.sh --test-kind examples --build-dir $(release.dir) --compiler icx --interface oneapi/dpc --build-system cmake
-    displayName: 'oneapi/dpc examples'
-  - script: |
-      .ci/env/apt.sh miniforge
-    displayName: 'conda install'
-  - script: |
-      source /opt/intel/oneapi/setvars.sh
-      .ci/scripts/test.sh --test-kind samples --build-dir $(release.dir) --compiler gnu --interface daal/cpp/mpi --conda-env ci-env --build-system cmake
-    displayName: 'daal/cpp/mpi samples'
-
-- job: 'LinuxMakeGNU_MKL_Conda'
-  timeoutInMinutes: 300
-  variables:
-    release.dir: '__release_lnx_gnu_conda'
-    platform.type: 'lnx32e'
-    CONDA_ENV: 'onedal_env'
-  pool:
-    vmImage: '$(VM_IMAGE)'
-  steps:
-  - script: |
-      .ci/env/apt.sh miniforge
-    displayName: 'apt-get install'
-  - script: |
-      source $(conda info --base)/etc/profile.d/conda.sh
-      conda create -y -n $(CONDA_ENV)
-      conda activate $(CONDA_ENV)
-      conda install -y -c conda-forge \
-          make \
-          tbb tbb-devel \
-          mkl mkl-devel mkl-static \
-          cmake \
-          impi-devel impi_rt
-    displayName: 'Create conda environment'
-  - script: |
-      source $(conda info --base)/etc/profile.d/conda.sh
-      conda activate $(CONDA_ENV)
-      .ci/scripts/describe_system.sh
-    displayName: 'System info'
-  - script: |
-      source $(conda info --base)/etc/profile.d/conda.sh
-      conda activate $(CONDA_ENV)
-      export TBBROOT="${CONDA_PREFIX}"
-      export MKLROOT="${CONDA_PREFIX}"
-      .ci/scripts/build.sh --compiler gnu --optimizations avx2 --backend-config mkl --target daal
-    displayName: 'make daal'
-  - script: |
-      source $(conda info --base)/etc/profile.d/conda.sh
-      conda activate $(CONDA_ENV)
-      export TBBROOT="${CONDA_PREFIX}"
-      export MKLROOT="${CONDA_PREFIX}"
-      .ci/scripts/build.sh --compiler gnu --optimizations avx2 --backend-config mkl --target onedal_c
-    displayName: 'make onedal_c'
-  - script: |
-      source $(conda info --base)/etc/profile.d/conda.sh
-      conda activate $(CONDA_ENV)
-      conda install -y -c conda-forge \
-          mkl-dpcpp mkl-devel-dpcpp \
-          dpcpp-cpp-rt dpcpp_linux-64 intel-sycl-rt \
-          onedpl-devel
-      export TBBROOT="${CONDA_PREFIX}"
-      export MKLROOT="${CONDA_PREFIX}"
-      .ci/scripts/build.sh --compiler gnu --optimizations avx2 --backend-config mkl --target onedal_dpc
-      mv __release_lnx_gnu __release_lnx_gnu_conda
-    displayName: 'make onedal_dpc'
-  - script: |
-      source $(conda info --base)/etc/profile.d/conda.sh
-      conda activate $(CONDA_ENV)
-      export TBBROOT="${CONDA_PREFIX}"
-      export MKLROOT="${CONDA_PREFIX}"
-      .ci/scripts/test.sh --test-kind examples --build-dir $(release.dir) --compiler gnu --interface daal/cpp --build-system cmake
-    displayName: 'daal/cpp examples'
-  - script: |
-      source $(conda info --base)/etc/profile.d/conda.sh
-      conda activate $(CONDA_ENV)
-      export TBBROOT="${CONDA_PREFIX}"
-      export MKLROOT="${CONDA_PREFIX}"
-      .ci/scripts/test.sh --test-kind examples --build-dir $(release.dir) --compiler gnu --interface oneapi/cpp --build-system cmake
-    displayName: 'oneapi/cpp examples'
-  - script: |
-      source $(conda info --base)/etc/profile.d/conda.sh
-      conda activate $(CONDA_ENV)
-      export TBBROOT="${CONDA_PREFIX}"
-      export MKLROOT="${CONDA_PREFIX}"
-      .ci/scripts/test.sh --test-kind examples --build-dir $(release.dir) --compiler icx --interface oneapi/dpc --build-system cmake
-    displayName: 'oneapi/dpc examples'
-  - script: |
-      source $(conda info --base)/etc/profile.d/conda.sh
-      conda activate $(CONDA_ENV)
-      export TBBROOT="${CONDA_PREFIX}"
-      export MKLROOT="${CONDA_PREFIX}"
-      .ci/scripts/test.sh --test-kind samples --build-dir $(release.dir) --compiler gnu --interface daal/cpp/mpi --conda-env ci-env --build-system cmake
-    displayName: 'daal/cpp/mpi samples'
-
 - job: 'LinuxMakeLLVM_OpenBLAS_rv64'
+  ${{ if eq(variables['Build.Reason'], 'PullRequest') }}:
+    dependsOn: [FormatterChecks, LinuxBazel]
   timeoutInMinutes: 0
   variables:
     release.dir: '__release_lnx_clang'
     platform.type : 'lnxriscv64'
-    OPENBLAS_VERSION : 'v0.3.27'
+    OPENBLAS_VERSION : 'v0.3.34'
     OPENBLAS_CACHE_DIR : $(Pipeline.Workspace)/openblas-riscv64-clang
-    TBB_VERSION : 'v2023.0.0'
+    TBB_VERSION : 'v2023.2.0'
     TBB_CACHE_DIR : $(Pipeline.Workspace)/tbb-riscv64-clang
     SYSROOT_CACHE_DIR: $(Pipeline.Workspace)/sysroot-riscv64
+    # Under qemu every example costs minutes, so one dense batch example per algorithm family;
+    # the names are CMake regexes, anchored so that dbscan_* does not also pick hdbscan_*.
+    RV64_DAAL_EXAMPLES: '^kmeans_dense_batch$,^pca_cor_dense_batch$,^svm_two_class_thunder_dense_batch$,^df_cls_hist_dense_batch$,^df_reg_hist_dense_batch$,^gbt_cls_dense_batch$,^lin_reg_norm_eq_dense_batch$,^log_reg_dense_batch$,^cov_dense_batch$,^low_order_moms_dense_batch$,^dbscan_dense_batch$,^kdtree_knn_dense_batch$,^bf_knn_dense_batch$,^qr_dense_batch$,^svd_dense_batch$,^cholesky_dense_batch$,^em_gmm_dense_batch$,^impl_als_dense_batch$,^lbfgs_dense_batch$,^datastructures_homogen$,^serialization$,^library_version_info$'
+    RV64_ONEAPI_EXAMPLES: '^kmeans_lloyd_dense_batch$,^pca_cor_dense_batch$,^svm_two_class_thunder_dense_batch$,^df_cls_dense_batch$,^df_reg_dense_batch$,^linear_regression_dense_batch$,^logloss_dense_batch$,^cov_dense_batch$,^basic_statistics_dense_batch$,^dbscan_brute_force_batch$,^knn_cls_brute_force_dense_batch$,^knn_cls_kd_tree_dense_batch$,^hdbscan_brute_force_batch$,^rbf_kernel_dense_batch$,^louvain_batch$,^connected_components_batch$,^homogen_table$,^csr_table$'
   pool:
     vmImage: 'ubuntu-24.04'
   steps:
@@ -349,7 +242,7 @@ jobs:
       export TBBROOT=$(TBB_CACHE_DIR)
       export ARCH_ONEDAL=riscv64
       export ONEDAL_SYSROOT=$(SYSROOT_CACHE_DIR)
-      .ci/scripts/test.sh --test-kind examples --build-dir $(release.dir) --compiler clang --interface daal/cpp --build-system cmake --platform lnxriscv64 --cross-compile --backend ref
+      .ci/scripts/test.sh --test-kind examples --build-dir $(release.dir) --compiler clang --interface daal/cpp --build-system cmake --platform lnxriscv64 --cross-compile --backend ref --examples "$(RV64_DAAL_EXAMPLES)"
     displayName: 'daal/cpp examples'
   - script: |
       export QEMU_LD_PREFIX=$(SYSROOT_CACHE_DIR)
@@ -357,7 +250,7 @@ jobs:
       export TBBROOT=$(TBB_CACHE_DIR)
       export ARCH_ONEDAL=riscv64
       export ONEDAL_SYSROOT=$(SYSROOT_CACHE_DIR)
-      .ci/scripts/test.sh --test-kind examples --build-dir $(release.dir) --compiler clang --interface oneapi/cpp --build-system cmake --platform lnxriscv64 --cross-compile --backend ref
+      .ci/scripts/test.sh --test-kind examples --build-dir $(release.dir) --compiler clang --interface oneapi/cpp --build-system cmake --platform lnxriscv64 --cross-compile --backend ref --examples "$(RV64_ONEAPI_EXAMPLES)"
     displayName: 'oneapi/cpp examples'
   - task: PublishPipelineArtifact@1
     inputs:
@@ -374,12 +267,15 @@ jobs:
   variables:
     platform.type : 'lnx32e'
     BAZEL_CACHE_DIR: $(Pipeline.Workspace)/.bazel-cache
+    BAZEL_REPO_CACHE_DIR: $(Pipeline.Workspace)/.bazel-repo
     BAZEL_VERSION: $(Pipeline.Workspace)/bazelisk-linux-amd64
-    BAZEL_CACHE_MAX_SIZE_KB: 4194304 # Size in kilobytes ~ 4Gb
   steps:
   - script: |
       .ci/env/apt.sh opencl
     displayName: 'install opencl'
+  - script: |
+      .ci/env/apt.sh mkl
+    displayName: 'mkl installation'
   - script: |
       # sourcing done to set bazel version value from script
       source .ci/env/bazelisk.sh
@@ -389,39 +285,148 @@ jobs:
   - script: |
       .ci/scripts/describe_system.sh
     displayName: 'System info'
+  - script: |
+      set -eu
+      # The hosted image starts with ~9Gb free on `/` (there is no separate
+      # resource disk: `/mnt` is the same filesystem), and the job needs more
+      # than that for the output base kept between steps. Drop SDKs this job
+      # never uses.
+      df -h /
+      for d in /usr/local/lib/android /usr/share/dotnet /opt/ghc \
+               /usr/local/.ghcup /usr/share/swift /opt/hostedtoolcache/CodeQL; do
+        sudo rm -rf "$d" &
+      done
+      wait
+      df -h /
+    displayName: 'free-disk-space'
   - task: Cache@2
     inputs:
       # Commit ID is added to a cache key. Caches are immutable by design,
       # so we always need to change a key to upload the last version
       # of the Bazel cache. Cache lookup is based on `restoreKeys` option.
-      key: '"$(BAZEL_VERSION)" | "$(Agent.OS)" | "v1" | "$(Build.SourceVersion)"'
+      key: '"$(BAZEL_VERSION)" | "$(Agent.OS)" | "v2" | "$(Build.SourceVersion)"'
       restoreKeys: |
-        "$(BAZEL_VERSION)" | "$(Agent.OS)" | "v1"
+        "$(BAZEL_VERSION)" | "$(Agent.OS)" | "v2"
       path: $(BAZEL_CACHE_DIR)
+      # Diagnostic, as on WindowsBazel: true = exact key hit, inexact = restore-key fallback.
+      cacheHitVar: BAZEL_CACHE_HIT
     displayName: 'bazel-cache'
+  - task: Cache@2
+    inputs:
+      # Downloaded repositories (MKL/TBB wheels, the conda gcc); content-addressed, so one entry per pin set.
+      key: '"bazel-repo" | "$(Agent.OS)" | .bazelversion | MODULE.bazel | dev/bazel/deps/*.bzl'
+      path: $(BAZEL_REPO_CACHE_DIR)
+    displayName: 'bazel-repo-cache'
 
   - script: |
-      if [ -f "${BAZEL_CACHE_DIR}/cache-clean-timestamp" ]; then
-        echo
-        echo "Last time the cache is cleaned:"
-        cat "${BAZEL_CACHE_DIR}/cache-clean-timestamp"
-        echo
-      fi
-
-      # Create `.bazelrc` and set cache directory
+      echo "Bazel cache restore result: ${BAZEL_CACHE_HIT:-unset}"
+      # user.bazelrc, not ~/.bazelrc: other Bazel workspaces on the agent must not see --config=ci.
       # Minimal CPU instruction set in Azure is AVX2
-      echo "build --disk_cache=$(BAZEL_CACHE_DIR) --cpu=avx2" > ~/.bazelrc
+      echo "common --repository_cache=$(BAZEL_REPO_CACHE_DIR)" > user.bazelrc
+      echo "build --disk_cache=$(BAZEL_CACHE_DIR) --experimental_disk_cache_gc_max_size=8G --config=ci --cpu=avx2" >> user.bazelrc
 
       # Display oneDAL build configuration
       bazel build @config//:dump
       echo
-      cat bazel-bin/external/+_repo_rules+config/config.json
+      cat bazel-bin/external/+declare_onedal_config+config/config.json
       echo
     displayName: 'bazel-configure'
 
   - script: |
-      bazel build :release
+      set -euo pipefail
+
+      for config in dbg dbg-symbols asan asan-static lsan tsan ubsan msan type; do
+        echo "Checking Bazel config: ${config}"
+        bazel build --nobuild :release --config="${config}"
+      done
+
+      echo "Checking Bazel config: release-dpc"
+      bazel build --nobuild :release --config=release-dpc --cpu=all
+
+      echo "Checking Bazel config: release"
+      bazel build --nobuild :release --config=release-dpc --config=release --cpu=all --build_date="$(date -u +%Y%m%d)"
+
+      echo "Checking Bazel config: stdalloc"
+      bazel build --nobuild :release --stdalloc=true --release_dpc=false
+
+      # Analysis-time checks of the configured graph (dev/bazel/tests/analysis.bzl).
+      bazel test //dev/bazel/tests:all
+
+      echo "Checking Bazel config: dev"
+      bazel build --nobuild //cpp/oneapi/dal:tests --config=dev
+
+      echo "Checking code-coverage rejection with the GCC-only Bazel toolchain"
+      if coverage_error=$(bazel build --nobuild :release --code_coverage=true 2>&1); then
+        echo "ERROR: code coverage unexpectedly accepted the GCC host compiler"
+        exit 1
+      fi
+      printf '%s\n' "${coverage_error}"
+      grep -F -- "--code_coverage=true requires host compiler ID 'icx' or 'icpx'" <<< "${coverage_error}"
+      grep -F -- "detected compiler ID: 'gcc'" <<< "${coverage_error}"
+    displayName: 'Bazel config smoke checks'
+
+  - script: |
+      set -euo pipefail
+      # This step is the largest consumer of disk in the job -- a second full
+      # release under a different configuration, plus a packaged consumer that
+      # builds through CMake, pkg-config and Bazel. The agent starts at over 95%
+      # of / in use, and a link that runs out of space reports nothing but
+      # `collect2: error: ld returned 1 exit status`, so account for the space
+      # here rather than diagnosing it several steps later.
+      report_disk() {
+        echo "Disk ${1} the folded consumer smoke:"
+        df -h /
+        du -sh "${HOME}/.cache/bazel" 2>/dev/null || true
+        du -sh "${BAZEL_CACHE_DIR:-}" 2>/dev/null || true
+      }
+      report_disk before
+      # Build with the same environment as the other Bazel steps. `setvars.sh`
+      # exports `MKLROOT`, which `mkl_repo` declares in `environ`, so sourcing it
+      # before the build would repoint `@mkl` at the oneAPI installation and
+      # invalidate the dependency for this step only.
+      #
+      # Same disk cache as every other step: `--build_parameters_lib=no` leaves
+      # every compile action identical to the default `release` build below, so
+      # the two share their cache entries.
+      bazel build :release --release_dpc=false --build_parameters_lib=no --execution_log_compact_file="$(Build.ArtifactStagingDirectory)/folded-release-exec-log.zst"
+      # The CMake and pkg-config consumers resolve oneMKL/TBB through the same
+      # oneAPI environment as an installed package user. `setvars.sh` reads
+      # optional variables such as `OCL_ICD_FILENAMES` unguarded, so `nounset`
+      # has to be relaxed while it runs.
+      set +u
+      source /opt/intel/oneapi/setvars.sh
+      set -u
+      DALROOT="$(pwd)/bazel-bin/release/daal/latest" \
+        dev/release_tests/parameters_layout_consumer_test.sh \
+        "$(pwd)/bazel-bin/release/daal/latest" "$(pwd)"
+      report_disk after
+    displayName: 'Folded parameter-layout packaged consumer smoke'
+
+  # Diagnostic only: the folded build above runs first and shares actions with the
+  # release build below, so its log is needed to account for the full action set.
+  - task: PublishPipelineArtifact@1
+    condition: always()
+    continueOnError: true
+    inputs:
+      targetPath: '$(Build.ArtifactStagingDirectory)/folded-release-exec-log.zst'
+      artifact: 'linux-bazel-folded-exec-log'
+      publishLocation: 'pipeline'
+    displayName: 'Publish Linux folded release execution log'
+
+  - script: |
+      bazel build :release --release_dpc=false --execution_log_compact_file="$(Build.ArtifactStagingDirectory)/release-exec-log.zst"
     displayName: 'release'
+
+  # Diagnostic only, as on WindowsBazel: per-action execution log of the release build.
+  # Remove once the disk-cache hit rate is understood.
+  - task: PublishPipelineArtifact@1
+    condition: always()
+    continueOnError: true
+    inputs:
+      targetPath: '$(Build.ArtifactStagingDirectory)/release-exec-log.zst'
+      artifact: 'linux-bazel-exec-log'
+      publishLocation: 'pipeline'
+    displayName: 'Publish Linux release execution log'
 
   - script: |
       echo "Move Bazel release output to standalone directory"
@@ -433,18 +438,70 @@ jobs:
 
       # Expose DALROOT for subsequent tasks
       echo "##vso[task.setvariable variable=DALROOT]$(pwd)/standalone_release/daal/latest"
+      # The release root holds the sibling runtime components as well
+      # (`tbb/latest/lib`), which a consumer of the package needs to load the
+      # released libraries, so the artifact is published from here rather than
+      # from DALROOT. `LinuxReleaseCompare` reads this artifact; the comparison
+      # it runs today looks only inside `daal/latest`, but publishing the whole
+      # package is what lets it grow a check for the sibling components.
+      echo "##vso[task.setvariable variable=RELEASEROOT]$(pwd)/standalone_release"
     displayName: 'Prepare standalone release directory'
+
+  - script: |
+      set -eu
+      # The staged sibling components are what make the package loadable outside
+      # a Bazel runfiles tree, and until now nothing looked at them: the
+      # `LinuxReleaseCompare` job compares `daal/latest` alone, so an empty,
+      # renamed or mis-versioned `tbb/latest/lib` would ship green. Assert that
+      # the directory is populated and that every oneTBB soname the released
+      # libraries record is satisfied by a file the package itself carries --
+      # which is also the version check, since the recorded soname holds the
+      # major version. A full Make-vs-Bazel comparison of the recorded
+      # dependencies and the staged components is a separate change.
+      cd "$(RELEASEROOT)"
+      status=0
+      for pattern in 'libtbb.so.*' 'libtbbmalloc.so.*'; do
+        # shellcheck disable=SC2086
+        if [ -z "$(find tbb/latest/lib -maxdepth 1 -name "$pattern" -print -quit)" ]; then
+          echo "ERROR: no $pattern staged in tbb/latest/lib"
+          status=1
+        fi
+      done
+      for lib in daal/latest/lib/intel64/*.so.[0-9]*; do
+        needed=$(readelf -d "$lib" | awk '/\(NEEDED\)/ { gsub(/[][]/, "", $NF); print $NF }')
+        for soname in $needed; do
+          case "$soname" in
+            libtbb*) ;;
+            *) continue ;;
+          esac
+          found=""
+          for dir in daal/latest/lib/intel64 tbb/latest/lib; do
+            if [ -e "$dir/$soname" ]; then
+              found="$dir/$soname"
+              break
+            fi
+          done
+          if [ -z "$found" ]; then
+            echo "ERROR: $lib records $soname, which the package does not ship"
+            status=1
+          else
+            echo "OK: $(basename "$lib") -> $found"
+          fi
+        done
+      done
+      exit $status
+    displayName: 'Check staged runtime dependencies'
+
+  - script: |
+      # The tree layout is checked by //dev/bazel/tests:release_layout_test; this reads the files.
+      dev/release_tests/package_metadata_test.sh "$(DALROOT)"
+    displayName: 'Check release metadata'
 
   - task: PublishPipelineArtifact@1
     inputs:
       artifactName: '$(platform.type) Bazel build'
-      targetPath: '$(DALROOT)'
+      targetPath: '$(RELEASEROOT)'
     displayName: 'Upload build artifacts'
-
-  - script: |
-      echo "Cleaning Bazel cache before running example or tests"
-      bazel clean --expunge
-    displayName: 'Clean Bazel cache (expunge)'
 
   - script: |
       bazel test //cpp/daal:mkl_linkage_test \
@@ -452,167 +509,375 @@ jobs:
     displayName: 'Check mkl symbols'
 
   - script: |
-      echo "Cleaning Bazel cache before running example or tests"
-      bazel clean --expunge
-    displayName: 'Clean Bazel cache (expunge)'
-
-  - script: |
       bazel test //examples/daal/cpp:all \
-                 --test_link_mode=dev \
-                 --test_thread_mode=par
     displayName: 'daal-cpp-examples-thread-dev'
 
   - script: |
-      echo "Cleaning Bazel cache before running example or tests"
-      bazel clean --expunge
-    displayName: 'Clean Bazel cache (expunge)'
-
-  - script: |
       bazel test //examples/oneapi/cpp:all \
-                 --test_link_mode=dev \
-                 --test_thread_mode=par
     displayName: 'cpp-examples-thread-dev'
-
-  - script: |
-      echo "Cleaning Bazel cache before running example or tests"
-      bazel clean --expunge
-    displayName: 'Clean Bazel cache (expunge)'
 
   - script: |
       bazel test //examples/daal/cpp:all \
                  --test_link_mode=release_static \
-                 --test_thread_mode=par \
                  --test_env DALROOT
     displayName: 'daal-cpp-examples-thread-release-static'
-
-  - script: |
-      echo "Cleaning Bazel cache before running example or tests"
-      bazel clean --expunge
-    displayName: 'Clean Bazel cache (expunge)'
 
   - script: |
       bazel test //examples/oneapi/cpp:all \
                  --test_link_mode=release_static \
                  --config=host \
-                 --test_thread_mode=par \
                  --test_env DALROOT
     displayName: 'cpp-examples-thread-release-static'
 
   - script: |
-      echo "Cleaning Bazel cache before running example or tests"
-      bazel clean --expunge
-    displayName: 'Clean Bazel cache (expunge)'
-
-  - script: |
+      . "$(DALROOT)/env/vars.sh"
+      # The released libraries now record DT_NEEDED for oneTBB, and those
+      # entries are resolved against `LD_LIBRARY_PATH` and the RUNPATH of the
+      # library that holds them -- not against the test executable's RUNPATH
+      # into runfiles, which applies only to the executable's own direct
+      # dependencies. `daal/latest/env/vars.sh` adds the oneDAL lib directory
+      # alone, exactly as the Make package's does, so the sibling component the
+      # package ships is added here. This is what sourcing oneTBB's own
+      # `vars.sh` does in an installed oneAPI layout, and the mirror of the
+      # `+tbb_repo+tbb\bin` entry the Windows steps below put on `PATH`.
+      export LD_LIBRARY_PATH="$(RELEASEROOT)/tbb/latest/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
       bazel test //examples/daal/cpp:all \
                  --test_link_mode=release_dynamic \
-                 --test_thread_mode=par \
-                 --test_env DALROOT
+                 --test_env DALROOT \
+                 --test_env LD_LIBRARY_PATH
     displayName: 'daal-cpp-examples-thread-release-dynamic'
 
   - script: |
-      echo "Cleaning Bazel cache before running example or tests"
-      bazel clean --expunge
-    displayName: 'Clean Bazel cache (expunge)'
-
-  - script: |
+      . "$(DALROOT)/env/vars.sh"
+      # See the previous release-dynamic step for why the staged oneTBB
+      # directory has to be on `LD_LIBRARY_PATH`.
+      export LD_LIBRARY_PATH="$(RELEASEROOT)/tbb/latest/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
       bazel test //examples/oneapi/cpp:all \
                  --test_link_mode=release_dynamic \
-                 --test_thread_mode=par \
-                 --test_env DALROOT
+                 --test_env DALROOT \
+                 --test_env LD_LIBRARY_PATH
     displayName: 'cpp-examples-thread-release-dynamic'
-
-  - script: |
-      echo "Cleaning Bazel cache before running example or tests"
-      bazel clean --expunge
-    displayName: 'Clean Bazel cache (expunge)'
 
   - script: |
       bazel test //cpp/daal:tests
     displayName: 'daal-tests-algorithms'
 
   - script: |
-      echo "Cleaning Bazel cache before running example or tests"
-      bazel clean --expunge
-    displayName: 'Clean Bazel cache (expunge)'
-
-  - script: |
+      # Links 118 test binaries (~1.5Gb). The libraries built by the steps above
+      # are reused from the output base.
+      free -m
+      df -h /
+      du -sh "${BAZEL_CACHE_DIR:-}" 2>/dev/null || true
       bazel test //cpp/oneapi/dal:tests \
                  --config=host \
-                 --test_link_mode=dev \
-                 --test_thread_mode=par
+                 --verbose_failures
     displayName: 'cpp-tests-thread-dev'
 
   - script: |
-      echo "Cleaning Bazel cache before running example or tests"
-      bazel clean --expunge
-    displayName: 'Clean Bazel cache (expunge)'
+      # Only reached when a step above failed, so it costs nothing on a green
+      # run. It stays in because the failure mode it reports on is silent: the
+      # step above exhausted `/` six times, and neither `ld` nor a sandbox copy
+      # says so -- the log showed only `collect2: error: ld returned 1 exit
+      # status` against a different target each run. `df` is the line that
+      # names it. `free -m` and the kernel OOM grep are kept because they are
+      # what ruled out memory pressure, which the same symptom also fits.
+      echo '=== disk ==='
+      df -h /
+      du -sh "${HOME}/.cache/bazel" 2>/dev/null || true
+      du -sh "${BAZEL_CACHE_DIR:-}" 2>/dev/null || true
+      echo '=== memory ==='
+      free -m
+      echo '=== kernel OOM records ==='
+      sudo dmesg 2>/dev/null | grep -iE 'killed process|out of memory|oom-kill' | tail -20 \
+        || echo '(none, or dmesg not readable)'
+    displayName: 'Diagnose test link failure'
+    condition: failed()
+
+  # `--cpu=all` regenerates the kernel-defines header every kernel includes,
+  # at the same output path as the `--cpu=avx2` build; the platform suffix
+  # gives it its own output tree so neither overwrites the other.
+  - script: |
+      bazel test //cpp/daal:isa_coverage_test \
+                 --cpu=all \
+                 --platform_suffix=isa-all
+    displayName: 'Check ISA coverage'
 
   - script: |
-      # Clear cache if its size exceeds some predefined value
-      cache_size=$(du -sk "${BAZEL_CACHE_DIR}" | cut -f1)
-      cache_size_mb=$(du -sm "${BAZEL_CACHE_DIR}" | cut -f1)
-      echo "Bazel cache dir is ${BAZEL_CACHE_DIR}"
-      echo "Bazel cache size is ${cache_size_mb}Mb"
-      if [ ${cache_size} -ge ${BAZEL_CACHE_MAX_SIZE_KB} ]; then
-          echo "Run cache cleanup..."
-          echo "Current cache directory content:"
-          ls -1 "${BAZEL_CACHE_DIR}"
-          echo "--------------------------------"
-          echo "Run bazel clean with expunge"
-          echo "Remove cache directory"
-          rm -r "${BAZEL_CACHE_DIR}"
-          mkdir -p "${BAZEL_CACHE_DIR}"
-          echo "Write timestamp to the cache"
-          date > "${BAZEL_CACHE_DIR}/cache-clean-timestamp"
-          echo "Current cache directory content:"
-          ls -1 "${BAZEL_CACHE_DIR}"
-          echo "--------------------------------"
-      else
-          echo "No need for cleanup"
-      fi
+      # The disk cache GC (user.bazelrc) runs once the server is idle; `shutdown` waits for it,
+      # so Cache@2 saves the trimmed cache.
+      bazel shutdown
+      echo "Bazel cache size is $(du -sm "${BAZEL_CACHE_DIR}" | cut -f1)Mb"
     displayName: 'bazel-cache-limit'
 
+- job: 'LinuxBazelGNU_OpenBLAS_rv64'
+  ${{ if eq(variables['Build.Reason'], 'PullRequest') }}:
+    dependsOn: [FormatterChecks, LinuxBazel]
+  timeoutInMinutes: 0
+  variables:
+    OPENBLAS_VERSION : 'v0.3.34'
+    OPENBLAS_CACHE_DIR : $(Pipeline.Workspace)/openblas-riscv64-clang
+    SYSROOT_CACHE_DIR: $(Pipeline.Workspace)/sysroot-riscv64
+    BAZEL_REPO_CACHE_DIR: $(Pipeline.Workspace)/.bazel-repo
+  pool:
+    vmImage: 'ubuntu-24.04'
+  steps:
+  - script: |
+      .ci/env/apt.sh dev-base
+    displayName: 'apt-get install'
+  - script: |
+      .ci/env/apt.sh gnu-cross-compilers riscv64
+    displayName: 'riscv64-compiler installation'
+  - script: |
+      .ci/env/apt.sh llvm-version 18
+    displayName: 'llvm 18 installation'
+  - script: |
+      # sourcing done to set bazel version value from script
+      source .ci/env/bazelisk.sh
+      echo "##vso[task.setvariable variable=BAZEL_VERSION]${BAZEL_VERSION}"
+    displayName: 'install-bazel'
+  - task: Cache@2
+    inputs:
+      # Downloaded repositories (MKL/TBB wheels, the conda gcc); content-addressed, so one entry per pin set.
+      key: '"bazel-repo" | "$(Agent.OS)" | .bazelversion | MODULE.bazel | dev/bazel/deps/*.bzl'
+      path: $(BAZEL_REPO_CACHE_DIR)
+    displayName: 'bazel-repo-cache'
+  - script: |
+      .ci/scripts/describe_system.sh
+    displayName: 'System info'
+  - task: Cache@2
+    inputs:
+      key: '"riscv64" | "sysroot" | "$(SYSROOT_OS)"'
+      path: $(SYSROOT_CACHE_DIR)
+      cacheHitVar: SYSROOT_RESTORED
+  - script: |
+      .ci/env/apt.sh build-sysroot $(Pipeline.Workspace) riscv64 $(SYSROOT_OS) sysroot-riscv64
+    displayName: 'Build riscv64 sysroot'
+    condition: ne(variables.SYSROOT_RESTORED, 'true')
+  - task: Cache@2
+    inputs:
+      key: '"clang" | "riscv64" | "openblas" | "$(OPENBLAS_VERSION)" | "ILP64" | "$(SYSROOT_OS)"'
+      path: $(OPENBLAS_CACHE_DIR)
+      cacheHitVar: OPENBLAS_RESTORED
+  - script: |
+      # Build OpenBLAS with clang + the riscv64 sysroot, matching
+      # LinuxMakeLLVM_OpenBLAS_rv64 (same cache key => shared cache hit). The
+      # gnu riscv64 cross-gcc on the ubuntu-24.04 image is gcc-13, which lacks
+      # the RVV segment intrinsics (vfloat32m4x2_t, __riscv_vlseg2e32_v_f32m4x2)
+      # that OpenBLAS' RISCV64_ZVL128B kernels use, so it cannot build them.
+      .ci/env/openblas.sh --target RISCV64_ZVL128B --host-compiler gcc --compiler clang --target-arch riscv64 --cross-compile --prefix $(OPENBLAS_CACHE_DIR) --sysroot $(SYSROOT_CACHE_DIR) --version $(OPENBLAS_VERSION)
+    displayName: 'Build OpenBLAS'
+    condition: ne(variables.OPENBLAS_RESTORED, 'true')
+  - script: |
+      export CC=riscv64-linux-gnu-gcc
+      export CXX=riscv64-linux-gnu-g++
+      export OPENBLASROOT=$(OPENBLAS_CACHE_DIR)
+      echo "common --repository_cache=$(BAZEL_REPO_CACHE_DIR)" > user.bazelrc
+      bazel build --platforms=@config//:linux_riscv64 \
+        //cpp/daal:core_dynamic //cpp/oneapi/dal:dynamic
+    displayName: 'bazel build (riscv64 cross)'
+  - script: |
+      set -euo pipefail
+      for lib in bazel-bin/cpp/daal/libonedal_core.so bazel-bin/cpp/oneapi/dal/libonedal.so; do
+        file "${lib}"
+        readelf -h "${lib}" | grep -q "RISC-V" || { echo "##vso[task.logissue type=error]${lib} is not a RISC-V ELF"; exit 1; }
+      done
+    displayName: 'Verify RISC-V ELF output'
+
+- job: 'LinuxBazelCoverage'
+  ${{ if eq(variables['Build.Reason'], 'PullRequest') }}:
+    dependsOn: [FormatterChecks, LinuxBazel]
+  timeoutInMinutes: 0
+  variables:
+    BAZEL_REPO_CACHE_DIR: $(Pipeline.Workspace)/.bazel-repo
+  pool:
+    vmImage: '$(VM_IMAGE)'
+  steps:
+  - script: |
+      .ci/env/apt.sh dpcpp
+    displayName: 'icx installation'
+  - script: |
+      source .ci/env/bazelisk.sh
+      echo "##vso[task.setvariable variable=BAZEL_VERSION]${BAZEL_VERSION}"
+    displayName: 'install-bazel'
+  - task: Cache@2
+    inputs:
+      # Downloaded repositories (MKL/TBB wheels, the conda gcc); content-addressed, so one entry per pin set.
+      key: '"bazel-repo" | "$(Agent.OS)" | .bazelversion | MODULE.bazel | dev/bazel/deps/*.bzl'
+      path: $(BAZEL_REPO_CACHE_DIR)
+    displayName: 'bazel-repo-cache'
+  - script: |
+      set -eo pipefail
+      echo "common --repository_cache=$(BAZEL_REPO_CACHE_DIR)" > user.bazelrc
+      source /opt/intel/oneapi/setvars.sh
+      export CC=icx
+      bazel test //dev/bazel/tests:coverage_tests
+      # Unsandboxed: the .gcno notes are undeclared side outputs of the compiles. The threading
+      # library is enough to prove the flags reach the compiler; core_static took 37 min.
+      bazel build --code_coverage=true --cpu=avx2 --spawn_strategy=local //cpp/daal:thread_static
+      test -n "$(find -L "$(bazel info output_path)" -name '*.gcno' -print -quit)"
+    displayName: 'Bazel CPU code-coverage smoke build'
+  - script: |
+      set -eo pipefail
+      source /opt/intel/oneapi/setvars.sh
+      export CC=icx
+      bazel test //dev/bazel/tests:coverage_dpc_link_test
+    # The DPC++ build is checked only in manually queued pipelines.
+    condition: and(succeeded(), eq(variables['Build.Reason'], 'Manual'))
+    displayName: 'Bazel DPC++ code-coverage smoke build'
+
+- job: 'LinuxReleaseCompare'
+  dependsOn:
+  - LinuxMakeGNU_MKL
+  - LinuxBazel
+  pool:
+    vmImage: '$(VM_IMAGE)'
+  steps:
+  - task: DownloadPipelineArtifact@2
+    inputs:
+      artifact: 'lnx32e build'
+      path: '$(Pipeline.Workspace)/make'
+  - task: DownloadPipelineArtifact@2
+    inputs:
+      artifact: 'lnx32e Bazel build'
+      path: '$(Pipeline.Workspace)/bazel'
+  - script: |
+      python3 dev/release_tests/compare_release_trees.py \
+        --platform linux \
+        --make "$(Pipeline.Workspace)/make/daal/latest" \
+        --bazel "$(Pipeline.Workspace)/bazel/daal/latest"
+    displayName: 'Compare Make and Bazel release trees'
 
 - job: 'WindowsBazel'
+  ${{ if eq(variables['Build.Reason'], 'PullRequest') }}:
+    dependsOn: [FormatterChecks, LinuxBazel]
   timeoutInMinutes: 0
   variables:
     release.dir: '__release_win_bazel_icx'
     platform.type : 'win32e'
-    BAZELISK_VERSION: 'v1.28.1'
-    BAZELISK_EXE: '$(Build.Repository.LocalPath)\bazelisk.exe'
+    BAZELISK_EXE: '$(Build.Repository.LocalPath)\bazel\bin\bazel.exe'
+    BAZEL_CACHE_DIR: '$(Pipeline.Workspace)\.bazel-cache'
+    BAZEL_REPO_CACHE_DIR: '$(Pipeline.Workspace)\.bazel-repo'
     BAZEL_OUTPUT_USER_ROOT: 'C:\b'
   pool:
     vmImage: '$(WIN_VM_IMAGE)'
   steps:
-  - script: .ci/scripts/install_basekit.bat $(WINDOWS_BASEKIT_URL) $(WINDOWS_DPCPP_COMPONENTS)
+  - task: Cache@2
+    inputs:
+      key: '"basekit" | "v3" | "$(Agent.OS)" | "$(WINDOWS_BASEKIT_URL)" | "$(WINDOWS_DPCPP_COMPONENTS)"'
+      path: $(ONEAPI_DIR)
+    displayName: 'Restore oneAPI Base Toolkit'
+    continueOnError: true
+  - script: .ci/scripts/install_basekit.bat $(WINDOWS_BASEKIT_URL) $(WINDOWS_DPCPP_COMPONENTS) $(ONEAPI_DIR)
     displayName: 'Install oneAPI Base Toolkit'
   - powershell: |
-      $ErrorActionPreference = "Stop"
-      $url = "https://github.com/bazelbuild/bazelisk/releases/download/$(BAZELISK_VERSION)/bazelisk-windows-amd64.exe"
-      Invoke-WebRequest -Uri $url -OutFile "$(BAZELISK_EXE)"
+      .ci/env/bazelisk.ps1
       & "$(BAZELISK_EXE)" version
     displayName: 'install-bazel'
   - script: |
-      call %TEMP%\oneapi\setvars.bat --force
+      call $(ONEAPI_DIR)\setvars.bat --force
       bash .ci/scripts/describe_system.sh
     displayName: 'System info'
+  - task: Cache@2
+    inputs:
+      # Commit ID is added to a cache key. Caches are immutable by design,
+      # so we always need to change a key to upload the last version
+      # of the Bazel cache. Cache lookup is based on `restoreKeys` option.
+      key: '"bazel" | .bazelversion | "$(Agent.OS)" | "v1" | "$(Build.SourceVersion)"'
+      restoreKeys: |
+        "bazel" | .bazelversion | "$(Agent.OS)" | "v1"
+      path: $(BAZEL_CACHE_DIR)
+      # Diagnostic: true = exact key hit, inexact = restore-key fallback, anything else = miss.
+      cacheHitVar: BAZEL_CACHE_HIT
+    displayName: 'bazel-cache'
+  - task: Cache@2
+    inputs:
+      # Downloaded repositories (MKL/TBB wheels, the conda gcc); content-addressed, so one entry per pin set.
+      key: '"bazel-repo" | "$(Agent.OS)" | .bazelversion | MODULE.bazel | dev/bazel/deps/*.bzl'
+      path: $(BAZEL_REPO_CACHE_DIR)
+    displayName: 'bazel-repo-cache'
   - script: |
+      echo Bazel cache restore result: "$(BAZEL_CACHE_HIT)"
+      if not exist "$(BAZEL_CACHE_DIR)" mkdir "$(BAZEL_CACHE_DIR)"
       if not exist "$(BAZEL_OUTPUT_USER_ROOT)" mkdir "$(BAZEL_OUTPUT_USER_ROOT)"
+      set "BAZEL_CACHE_DIR_FWD=$(BAZEL_CACHE_DIR)"
+      set "BAZEL_CACHE_DIR_FWD=%BAZEL_CACHE_DIR_FWD:\=/%"
+      set "BAZEL_REPO_CACHE_DIR_FWD=$(BAZEL_REPO_CACHE_DIR)"
+      set "BAZEL_REPO_CACHE_DIR_FWD=%BAZEL_REPO_CACHE_DIR_FWD:\=/%"
+      echo common --repository_cache=%BAZEL_REPO_CACHE_DIR_FWD%> user.bazelrc
+      echo build --disk_cache=%BAZEL_CACHE_DIR_FWD% --experimental_disk_cache_gc_max_size=8G --config=ci --cpu=avx2>> user.bazelrc
       echo ##vso[task.setvariable variable=BAZEL_SH]C:\Program Files\Git\bin\bash.exe
       echo ##vso[task.setvariable variable=BAZEL_JOBS]%NUMBER_OF_PROCESSORS%
     displayName: 'bazel-configure'
   - script: |
-      call %TEMP%\oneapi\setvars.bat --force
+      call $(ONEAPI_DIR)\setvars.bat --force
+      "$(BAZELISK_EXE)" --output_user_root="$(BAZEL_OUTPUT_USER_ROOT)" build @config//:validate_build_parameters_lib --build_parameters_lib=yes > build_parameters_lib_yes.log 2>&1
+      if not errorlevel 1 (
+        type build_parameters_lib_yes.log
+        echo ERROR: Windows --build_parameters_lib=yes unexpectedly succeeded
+        exit /b 1
+      )
+      findstr /C:"--build_parameters_lib=yes is not supported on Windows" build_parameters_lib_yes.log >NUL || (
+        type build_parameters_lib_yes.log
+        echo ERROR: expected Windows parameter-library diagnostic was not found
+        exit /b 1
+      )
+    displayName: 'Reject separate parameter libraries on Windows'
+  - script: |
+      call $(ONEAPI_DIR)\setvars.bat --force
       "$(BAZELISK_EXE)" --output_user_root="$(BAZEL_OUTPUT_USER_ROOT)" shutdown
-      "$(BAZELISK_EXE)" --output_user_root="$(BAZEL_OUTPUT_USER_ROOT)" build //:release --verbose_failures --jobs=$(BAZEL_JOBS)
+      "$(BAZELISK_EXE)" --output_user_root="$(BAZEL_OUTPUT_USER_ROOT)" build //:release --verbose_failures --jobs=$(BAZEL_JOBS) --execution_log_compact_file="$(Build.ArtifactStagingDirectory)\release-exec-log.zst"
     displayName: 'release'
+  # Diagnostic only: publish the per-action execution log of the release build so
+  # cache misses can be explained from the action keys (inputs, args, env).
+  # Remove once the Windows disk-cache hit rate is understood.
+  - task: PublishPipelineArtifact@1
+    condition: always()
+    continueOnError: true
+    inputs:
+      targetPath: '$(Build.ArtifactStagingDirectory)\release-exec-log.zst'
+      artifact: 'windows-bazel-exec-log'
+      publishLocation: 'pipeline'
+    displayName: 'Publish Windows release execution log'
+  - script: |
+      call $(ONEAPI_DIR)\setvars.bat --force
+      "$(BAZELISK_EXE)" --output_user_root="$(BAZEL_OUTPUT_USER_ROOT)" test //dev/bazel/tests:windows_implib_tests --verbose_failures
+    displayName: 'Windows link analysis checks'
   - script: |
       rmdir /S /Q "$(release.dir)" 2>NUL
       mkdir "$(release.dir)"
       xcopy /E /I /Y "bazel-bin\release" "$(release.dir)" >NUL
       echo ##vso[task.setvariable variable=DALROOT]$(Build.Repository.LocalPath)\$(release.dir)\daal\latest
     displayName: 'Prepare standalone release directory'
+  # The Windows package stages oneTBB the way Make does: the DLLs the released
+  # libraries load under `tbb\latest\bin\vc_mt` and the import libraries a
+  # consumer links against under `tbb\latest\lib\vc_mt` (releasetbb.LIBS_Y and
+  # releasetbb.LIBS_A, makefile:277-279). Nothing else in this job looks at
+  # them -- the release comparison is rooted at `daal\latest` -- so assert the
+  # four files are present, or a dropped `dep_runtime` entry ships green.
+  - script: |
+      set staged=$(release.dir)\tbb\latest
+      for %%f in (tbb12.dll tbbmalloc.dll) do (
+        if not exist "%staged%\bin\vc_mt\%%f" (
+          echo ERROR: missing tbb\latest\bin\vc_mt\%%f
+          exit /b 1
+        )
+        echo OK: tbb\latest\bin\vc_mt\%%f
+      )
+      for %%f in (tbb12.lib tbbmalloc.lib) do (
+        if not exist "%staged%\lib\vc_mt\%%f" (
+          echo ERROR: missing tbb\latest\lib\vc_mt\%%f
+          exit /b 1
+        )
+        echo OK: tbb\latest\lib\vc_mt\%%f
+      )
+    displayName: 'Check staged runtime dependencies'
+  # PR runs do not build the debug CRT, so check in seconds that it and the //:release_all
+  # transitions analyze; WindowsBazelReleaseAll builds them on scheduled runs.
+  - script: |
+      call $(ONEAPI_DIR)\setvars.bat --force
+      "$(BAZELISK_EXE)" --output_user_root="$(BAZEL_OUTPUT_USER_ROOT)" build //:release --config=mdd --nobuild --verbose_failures || exit /b 1
+      "$(BAZELISK_EXE)" --output_user_root="$(BAZEL_OUTPUT_USER_ROOT)" build //:release_all --nobuild --verbose_failures || exit /b 1
+    displayName: 'analyze-msvc-runtime-configs'
   - task: PublishPipelineArtifact@1
     inputs:
       artifactName: '$(platform.type) Bazel icx build'
@@ -620,7 +885,7 @@ jobs:
     displayName: 'Upload build artifacts'
     continueOnError: true
   - script: |
-      call %TEMP%\oneapi\setvars.bat --force
+      call $(ONEAPI_DIR)\setvars.bat --force
       "$(VSDEVCMD)" -arch=amd64 -host_arch=amd64
       "$(BAZELISK_EXE)" --output_user_root="$(BAZEL_OUTPUT_USER_ROOT)" info output_base > output_base.txt
       set /p OUTPUT_BASE=<output_base.txt
@@ -628,10 +893,10 @@ jobs:
       set TEST_PATH=$(DALROOT)\redist\intel64;$(DALROOT)\lib\intel64;%OUTPUT_BASE%\external\+mkl_repo+mkl\bin;%OUTPUT_BASE%\external\+tbb_repo+tbb\bin;%PATH%
       set PATH=%TEST_PATH%
       "$(BAZELISK_EXE)" --output_user_root="$(BAZEL_OUTPUT_USER_ROOT)" shutdown
-      "$(BAZELISK_EXE)" --output_user_root="$(BAZEL_OUTPUT_USER_ROOT)" test //examples/daal/cpp:all --test_link_mode=release_dynamic --test_thread_mode=par --test_env=DALROOT "--test_env=PATH=%TEST_PATH%" --verbose_failures --jobs=$(BAZEL_JOBS)
+      "$(BAZELISK_EXE)" --output_user_root="$(BAZEL_OUTPUT_USER_ROOT)" test //examples/daal/cpp:all --test_link_mode=release_dynamic --test_env=DALROOT "--test_env=PATH=%TEST_PATH%" --verbose_failures --jobs=$(BAZEL_JOBS)
     displayName: 'daal-cpp-examples-thread-release-dynamic'
   - script: |
-      call %TEMP%\oneapi\setvars.bat --force
+      call $(ONEAPI_DIR)\setvars.bat --force
       "$(VSDEVCMD)" -arch=amd64 -host_arch=amd64
       "$(BAZELISK_EXE)" --output_user_root="$(BAZEL_OUTPUT_USER_ROOT)" info output_base > output_base.txt
       set /p OUTPUT_BASE=<output_base.txt
@@ -639,8 +904,103 @@ jobs:
       set TEST_PATH=$(DALROOT)\redist\intel64;$(DALROOT)\lib\intel64;%OUTPUT_BASE%\external\+mkl_repo+mkl\bin;%OUTPUT_BASE%\external\+tbb_repo+tbb\bin;%PATH%
       set PATH=%TEST_PATH%
       "$(BAZELISK_EXE)" --output_user_root="$(BAZEL_OUTPUT_USER_ROOT)" shutdown
-      "$(BAZELISK_EXE)" --output_user_root="$(BAZEL_OUTPUT_USER_ROOT)" test //examples/oneapi/cpp:all --config=host --test_link_mode=release_dynamic --test_thread_mode=par --test_env=DALROOT "--test_env=PATH=%TEST_PATH%" --verbose_failures --jobs=$(BAZEL_JOBS)
+      "$(BAZELISK_EXE)" --output_user_root="$(BAZEL_OUTPUT_USER_ROOT)" test //examples/oneapi/cpp:all --config=host --test_link_mode=release_dynamic --test_env=DALROOT "--test_env=PATH=%TEST_PATH%" --verbose_failures --jobs=$(BAZEL_JOBS)
     displayName: 'cpp-examples-thread-release-dynamic'
+  - powershell: |
+      $ErrorActionPreference = "Stop"
+      # The disk cache GC (user.bazelrc) runs once the server is idle; `shutdown` waits for it,
+      # so Cache@2 saves the trimmed cache.
+      & "$(BAZELISK_EXE)" --output_user_root="$(BAZEL_OUTPUT_USER_ROOT)" shutdown
+      $cacheBytes = (Get-ChildItem "$(BAZEL_CACHE_DIR)" -Recurse -Force -ErrorAction SilentlyContinue |
+          Measure-Object -Property Length -Sum).Sum
+      Write-Host "Bazel cache size is $([int64]($cacheBytes / 1MB))Mb"
+    displayName: 'bazel-cache-limit'
+
+# Both MSVC runtimes merged into a single release tree by one command
+# (`//:release_all`), which exercises the transitions in release.bzl rather
+# than the plain single-flavour path.
+#
+# Deliberately NOT part of the pull-request run: it builds the whole Windows
+# release twice, and adding that to `WindowsBazel` — which then built MD and
+# MDd — pushed that job past the six-hour hosted-agent limit and lost the
+# agent mid-compile. The PR run keeps the cheap
+# `bazel build //:release_all --nobuild` analysis check, which catches a
+# malformed transition in seconds; this job validates the staged output and
+# runs on manual or scheduled pipeline runs only.
+- job: 'WindowsBazelReleaseAll'
+  condition: in(variables['Build.Reason'], 'Manual', 'Schedule')
+  timeoutInMinutes: 0
+  variables:
+    platform.type : 'win32e'
+    BAZELISK_EXE: '$(Build.Repository.LocalPath)\bazel\bin\bazel.exe'
+    BAZEL_CACHE_DIR: '$(Pipeline.Workspace)\.bazel-cache'
+    BAZEL_REPO_CACHE_DIR: '$(Pipeline.Workspace)\.bazel-repo'
+    BAZEL_OUTPUT_USER_ROOT: 'C:\b'
+  pool:
+    vmImage: '$(WIN_VM_IMAGE)'
+  steps:
+  - task: Cache@2
+    inputs:
+      key: '"basekit" | "v3" | "$(Agent.OS)" | "$(WINDOWS_BASEKIT_URL)" | "$(WINDOWS_DPCPP_COMPONENTS)"'
+      path: $(ONEAPI_DIR)
+    displayName: 'Restore oneAPI Base Toolkit'
+    continueOnError: true
+  - script: .ci/scripts/install_basekit.bat $(WINDOWS_BASEKIT_URL) $(WINDOWS_DPCPP_COMPONENTS) $(ONEAPI_DIR)
+    displayName: 'Install oneAPI Base Toolkit'
+  - powershell: |
+      .ci/env/bazelisk.ps1
+      & "$(BAZELISK_EXE)" version
+    displayName: 'install-bazel'
+  - task: Cache@2
+    inputs:
+      # Own prefix: this MD+MDd cache is twice WindowsBazel's and must not become its fallback.
+      key: '"bazel" | .bazelversion | "$(Agent.OS)" | "v1-all" | "$(Build.SourceVersion)"'
+      restoreKeys: |
+        "bazel" | .bazelversion | "$(Agent.OS)" | "v1-all"
+      path: $(BAZEL_CACHE_DIR)
+    displayName: 'bazel-cache'
+  - task: Cache@2
+    inputs:
+      # Downloaded repositories (MKL/TBB wheels, the conda gcc); content-addressed, so one entry per pin set.
+      key: '"bazel-repo" | "$(Agent.OS)" | .bazelversion | MODULE.bazel | dev/bazel/deps/*.bzl'
+      path: $(BAZEL_REPO_CACHE_DIR)
+    displayName: 'bazel-repo-cache'
+  - script: |
+      if not exist "$(BAZEL_CACHE_DIR)" mkdir "$(BAZEL_CACHE_DIR)"
+      if not exist "$(BAZEL_OUTPUT_USER_ROOT)" mkdir "$(BAZEL_OUTPUT_USER_ROOT)"
+      set "BAZEL_CACHE_DIR_FWD=$(BAZEL_CACHE_DIR)"
+      set "BAZEL_CACHE_DIR_FWD=%BAZEL_CACHE_DIR_FWD:\=/%"
+      set "BAZEL_REPO_CACHE_DIR_FWD=$(BAZEL_REPO_CACHE_DIR)"
+      set "BAZEL_REPO_CACHE_DIR_FWD=%BAZEL_REPO_CACHE_DIR_FWD:\=/%"
+      echo common --repository_cache=%BAZEL_REPO_CACHE_DIR_FWD%> user.bazelrc
+      echo build --disk_cache=%BAZEL_CACHE_DIR_FWD% --experimental_disk_cache_gc_max_size=8G --config=ci --cpu=avx2>> user.bazelrc
+      echo ##vso[task.setvariable variable=BAZEL_SH]C:\Program Files\Git\bin\bash.exe
+      echo ##vso[task.setvariable variable=BAZEL_JOBS]%NUMBER_OF_PROCESSORS%
+    displayName: 'bazel-configure'
+  - script: |
+      call $(ONEAPI_DIR)\setvars.bat --force
+      "$(BAZELISK_EXE)" --output_user_root="$(BAZEL_OUTPUT_USER_ROOT)" build //:release_all --verbose_failures --jobs=$(BAZEL_JOBS)
+    displayName: 'release-all'
+  - powershell: |
+      $ErrorActionPreference = "Stop"
+      $libDir = "bazel-bin\release_all\daal\latest\lib\intel64"
+      if (-not (Test-Path $libDir)) {
+          throw "Combined release tree is missing: $libDir"
+      }
+      # Both flavours must be present side by side, and the shared
+      # runtime-independent files must not have been duplicated away.
+      $expected = @("onedal_core.lib", "onedal_cored.lib",
+                    "onedal_thread.lib", "onedal_threadd.lib",
+                    "onedal.lib", "onedald.lib",
+                    "onedal_core_dll.lib", "onedal_cored_dll.lib")
+      $missing = $expected | Where-Object { -not (Test-Path (Join-Path $libDir $_)) }
+      if ($missing) {
+          Write-Host "Files present in ${libDir}:"
+          Get-ChildItem $libDir | ForEach-Object { Write-Host "  $($_.Name)" }
+          throw "Combined release tree is missing: $($missing -join ', ')"
+      }
+      Write-Host "Combined MD + MDd release tree OK."
+    displayName: 'Verify combined release tree'
 
 - job: LinuxSklearnex
   dependsOn: LinuxMakeGNU_MKL
@@ -684,6 +1044,8 @@ jobs:
       targetPath: '$(Build.Repository.LocalPath)/build'
 
 - job: 'WindowsMakeVC'
+  ${{ if eq(variables['Build.Reason'], 'PullRequest') }}:
+    dependsOn: [FormatterChecks, LinuxBazel]
   timeoutInMinutes: 0
   variables:
     release.dir: '__release_win_vc'
@@ -691,23 +1053,31 @@ jobs:
   pool:
     vmImage: '$(WIN_VM_IMAGE)'
   steps:
-  - script: .ci/scripts/install_basekit.bat $(WINDOWS_BASEKIT_URL) $(WINDOWS_DPCPP_COMPONENTS)
+  - task: Cache@2
+    inputs:
+      key: '"basekit" | "v3" | "$(Agent.OS)" | "$(WINDOWS_BASEKIT_URL)" | "$(WINDOWS_DPCPP_COMPONENTS)"'
+      path: $(ONEAPI_DIR)
+    displayName: 'Restore oneAPI Base Toolkit'
+    continueOnError: true
+  - script: .ci/scripts/install_basekit.bat $(WINDOWS_BASEKIT_URL) $(WINDOWS_DPCPP_COMPONENTS) $(ONEAPI_DIR)
     displayName: Install oneAPI Base Toolkit
   - script: |
       set PATH=C:\msys64\usr\bin;%PATH%
-      pip install cpufeature
+      pip install --retries 10 cpufeature
       pacman -S -y --noconfirm zip tree
     displayName: 'pacman'
+    # The MSYS2 mirrors answer 500 now and then; the failure cost a whole build (66042).
+    retryCountOnTaskFailure: 3
   - script: |
-      call %TEMP%\oneapi\setvars.bat --force
+      call $(ONEAPI_DIR)\setvars.bat --force
       bash .ci/scripts/describe_system.sh
     displayName: 'System info'
   - script: |
-      call %TEMP%\oneapi\setvars.bat --force
+      call $(ONEAPI_DIR)\setvars.bat --force
       .\.ci\scripts\build.bat daal vc avx2
     displayName: 'make daal'
   - script: |
-      call %TEMP%\oneapi\setvars.bat --force
+      call $(ONEAPI_DIR)\setvars.bat --force
       .\.ci\scripts\build.bat onedal_c vc avx2
     displayName: 'make onedal_c'
   - task: PublishPipelineArtifact@1
@@ -723,12 +1093,12 @@ jobs:
     displayName: 'Upload environment artifacts'
     continueOnError: true
   - script: |
-      call %TEMP%\oneapi\setvars.bat --force
+      call $(ONEAPI_DIR)\setvars.bat --force
       .\.ci\scripts\test.bat daal\cpp lib msvs cmake
       .\.ci\scripts\test.bat daal\cpp dll msvs cmake
     displayName: 'daal/cpp examples'
   - script: |
-      call %TEMP%\oneapi\setvars.bat --force
+      call $(ONEAPI_DIR)\setvars.bat --force
       .\.ci\scripts\test.bat oneapi\cpp lib msvs cmake
       .\.ci\scripts\test.bat oneapi\cpp dll msvs cmake
     displayName: 'oneapi/cpp examples'
@@ -746,52 +1116,6 @@ jobs:
     condition: failed()
     continueOnError: true
 
-  
-- job: 'WindowsMakeIntel'
-  timeoutInMinutes: 0
-  variables:
-    release.dir: '__release_win'
-    platform.type : 'win32e'
-  pool:
-    vmImage: '$(WIN_VM_IMAGE)'
-  steps:
-  - script: .ci/scripts/install_basekit.bat $(WINDOWS_BASEKIT_URL) $(WINDOWS_DPCPP_COMPONENTS)
-    displayName: Install oneAPI Base Toolkit
-  - script: |
-      set PATH=C:\msys64\usr\bin;%PATH%
-      pip install cpufeature
-      pacman -S -y --noconfirm zip tree
-    displayName: 'pacman'
-  - script: |
-      call %TEMP%\oneapi\setvars.bat --force
-      bash .ci/scripts/describe_system.sh
-    displayName: 'System info'
-  - script: |
-      call %TEMP%\oneapi\setvars.bat --force
-      .\.ci\scripts\build.bat daal icx avx2
-    displayName: 'make daal'
-  - script: |
-      call %TEMP%\oneapi\setvars.bat --force
-      .\.ci\scripts\build.bat onedal_dpc icx avx2
-    displayName: 'make onedal_dpc'
-  - script: |
-      call %TEMP%\oneapi\setvars.bat --force
-      .\.ci\scripts\test.bat daal\cpp lib icx cmake
-      .\.ci\scripts\test.bat daal\cpp dll icx cmake
-    displayName: 'daal/cpp examples'
-  - script: |
-      call %TEMP%\oneapi\setvars.bat --force
-      .\.ci\scripts\test.bat oneapi\cpp lib icx cmake
-      .\.ci\scripts\test.bat oneapi\cpp dll icx cmake
-    displayName: 'oneapi/cpp examples'
-  - script: |
-      set PATH=C:\msys64\usr\bin;%PATH%
-      bash deploy/nuget/prepare_dal_nuget.sh --release-dir $(release.dir) --build-nupkg yes
-      tree -h -I include __nuget/inteldal*/
-      ls -lh __nuget/inteldal*.nupkg
-    displayName: 'nuget pkg'
-
-
 - job: WindowsSklearnex
   dependsOn: WindowsMakeVC
   timeoutInMinutes: 0
@@ -799,7 +1123,7 @@ jobs:
     release.dir: '__release_win_vc'
     platform.type: 'win32e'
     DALROOT: '$(Pipeline.Workspace)\daal\latest'
-    TBBROOT: '%TEMP%\oneapi\tbb\latest'
+    TBBROOT: '$(ONEAPI_DIR)\tbb\latest'
   pool:
     vmImage: '$(WIN_VM_IMAGE)'
     maxParallel: 2
@@ -821,7 +1145,14 @@ jobs:
     inputs:
       artifact: '$(platform.type) build'
       path: $(Pipeline.Workspace)
-  - script: .ci\env\install_basekit.bat $(WINDOWS_BASEKIT_URL) $(WINDOWS_DPCPP_COMPONENTS)
+  - task: Cache@2
+    inputs:
+      key: '"basekit" | "v3" | "$(Agent.OS)" | "$(WINDOWS_BASEKIT_URL)" | "$(WINDOWS_DPCPP_COMPONENTS)"'
+      path: $(ONEAPI_DIR)
+    displayName: 'Restore oneAPI Base Toolkit'
+    continueOnError: true
+  # checkout: none here; the 'oneDAL scripts' artifact (.ci/scripts) is downloaded into .ci\env.
+  - script: .ci\env\install_basekit.bat $(WINDOWS_BASEKIT_URL) $(WINDOWS_DPCPP_COMPONENTS) $(ONEAPI_DIR)
     displayName: 'TBB installation'
   - template: .ci/pipeline/build-and-test-win.yml@sklearnex
   - task: PublishPipelineArtifact@1

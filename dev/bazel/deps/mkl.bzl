@@ -16,7 +16,28 @@
 
 load("@onedal//dev/bazel:repos.bzl", "repos")
 
+# Pinned in requirements_lock.txt (Renovate); keep all oneMKL packages on one version.
 mkl_repo = repos.prebuilt_libs_repo_rule(
+    root_env_var = "MKLROOT",
+    pypi_packages = [
+        # Static for the host build; the DPC build uses the dynamic classic MKL.
+        "mkl-static",
+        "mkl",
+        "mkl-include",
+        "onemkl-sycl-include",
+        # These wheels ship only the versioned `.so.N`, which mkl.tpl.BUILD globs.
+        "onemkl-sycl-blas",
+        "onemkl-sycl-lapack",
+        "onemkl-sycl-sparse",
+        "onemkl-sycl-rng",
+    ],
+    # Windows CPU/MSVC builds; Windows DPC++/SYCL dependencies are out of scope.
+    win_pypi_packages = [
+        "mkl-static",
+        "mkl",
+        "mkl-devel",
+        "mkl-include",
+    ],
     includes = [
         "include",
     ],
@@ -32,24 +53,37 @@ mkl_repo = repos.prebuilt_libs_repo_rule(
         "lib/libmkl_sycl_sparse.so*",
         "lib/libmkl_sycl_rng.so*",
     ],
-    build_template = "@onedal//dev/bazel/deps:mkl.tpl.BUILD",
-    win_includes = [
-        "include",
+    # VML kernels are dlopened like the dispatch kernels, but no oneDAL target is known to need one.
+    optional_libs = [
+        "lib/libmkl_vml_*.so*",
     ],
+    # The ISA families vary between releases, but a package with no dispatch kernel fails at the
+    # first MKL call, so fail here instead. On Windows the required `bin/*.dll` covers them.
+    required_any_libs = [
+        "lib/libmkl_def.so*",
+        "lib/libmkl_avx*.so*",
+        "lib/libmkl_mc*.so*",
+    ],
+    required_any_libs_description = "a classic MKL CPU dispatch kernel",
+    build_template = "@onedal//dev/bazel/deps:mkl.tpl.BUILD",
     win_libs = [
         "lib/mkl_core.lib",
         "lib/mkl_intel_ilp64.lib",
-        "lib/mkl_tbb_thread.lib",
+        # Also the debug-CRT `mkl_tbb_threadd.lib`; mkl_win.tpl.BUILD names each variant.
+        "lib/mkl_tbb_thread*.lib",
+        "lib/mkl_core_dll.lib",
+        "lib/mkl_intel_lp64_dll.lib",
+        "lib/mkl_intel_thread_dll.lib",
+    ],
+    # The downloaded Windows wheels carry no SYCL domains; a oneAPI MKLROOT does.
+    win_optional_libs = [
+        "lib/mkl_sycl_blas_dll.lib",
+        "lib/mkl_sycl_lapack_dll.lib",
+        "lib/mkl_sycl_rng_dll.lib",
+        "lib/mkl_sycl_sparse_dll.lib",
     ],
     win_bins = [
         "bin/*.dll",
     ],
     win_build_template = "@onedal//dev/bazel/deps:mkl_win.tpl.BUILD",
-    download_mapping = {
-    # Required directory layout and layout in the downloaded
-    # archives may be different. Mapping helps to setup relations
-    # between required layout (LHS) and downloaded (RHS).
-    # For example in this case, files from `lib/*` will be copied to `lib/intel64/*`.
-    # "lib/intel64": "lib/",
-    },
 )

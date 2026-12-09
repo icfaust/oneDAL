@@ -34,6 +34,7 @@
 #include "src/externals/service_blas.h"
 #include "src/externals/service_spblas.h"
 #include "src/services/service_data_utils.h"
+#include "src/algorithms/kmeans/kmeans_lloyd_helper.h"
 
 namespace daal
 {
@@ -85,7 +86,7 @@ struct PostProcessing<lloydDense, algorithmFPType, cpu>
         }
 
         SafeStatus safeStat;
-        daal::threader_for(nBlocks, nBlocks, [&](int iBlock) {
+        daal::threader_for(nBlocks, 1, [&](int iBlock) {
             algorithmFPType * x_clusters = tlsTask.local();
             DAAL_CHECK_MALLOC_THR(x_clusters);
             const size_t blockSize = (iBlock == nBlocks - 1) ? n - iBlock * blockSizeDefault : blockSizeDefault;
@@ -110,7 +111,12 @@ struct PostProcessing<lloydDense, algorithmFPType, cpu>
             algorithmFPType beta               = 0.0;
             DAAL_INT ldaty                     = nClusters;
 
-            BlasInst<algorithmFPType, cpu>::xxgemm(&transa, &transb, &_m, &_n, &_k, &alpha, inClusters, &lda, data, &ldy, &beta, x_clusters, &ldaty);
+            // threader_isolate keeps this thread from starting another block while it waits in MKL gemm;
+            // that block would get the same x_clusters from tlsTask and overwrite it.
+            daal::threader_isolate([&]() {
+                BlasInst<algorithmFPType, cpu>::xxgemm(&transa, &transb, &_m, &_n, &_k, &alpha, inClusters, &lda, data, &ldy, &beta, x_clusters,
+                                                       &ldaty);
+            });
 
             for (size_t i = 0; i < blockSize; i++)
             {
@@ -147,7 +153,7 @@ struct PostProcessing<lloydDense, algorithmFPType, cpu>
         DAAL_CHECK_MALLOC(goalLocalData);
 
         SafeStatus safeStat;
-        daal::threader_for(nBlocks, nBlocks, [&](const int iBlock) {
+        daal::threader_for(nBlocks, 1, [&](const int iBlock) {
             const size_t blockSize = (iBlock == nBlocks - 1) ? n - iBlock * blockSizeDefault : blockSizeDefault;
 
             ReadRows<algorithmFPType, cpu> mtData(*const_cast<NumericTable *>(ntData), iBlock * blockSizeDefault, blockSize);
@@ -169,7 +175,7 @@ struct PostProcessing<lloydDense, algorithmFPType, cpu>
                 }
             } /* for (size_t k = 0; k < blockSize; k++) */
             goalLocalData[iBlock] = goal;
-        }); /* daal::threader_for( nBlocks, nBlocks, [=](int k) */
+        }); /* daal::threader_for( nBlocks, 1, [=](int k) */
 
         DAAL_CHECK_SAFE_STATUS();
 
@@ -210,11 +216,15 @@ struct PostProcessing<lloydCSR, algorithmFPType, cpu>
             clSq[k] = sum * 0.5;
         }
 
+        TArrayScalable<algorithmFPType, cpu> centroidsT(p * nClusters);
+        DAAL_CHECK(centroidsT.get(), services::ErrorMemoryAllocationFailed);
+        transposeCentroids<algorithmFPType, cpu>(inClusters, nClusters, p, centroidsT.get());
+
         SafeStatus safeStat;
         CSRNumericTableIface * ntDataCsr = dynamic_cast<CSRNumericTableIface *>(const_cast<NumericTable *>(ntData));
         DAAL_CHECK(ntDataCsr, services::ErrorEmptyCSRNumericTable);
 
-        daal::threader_for(nBlocks, nBlocks, [&](int iBlock) {
+        daal::threader_for(nBlocks, 1, [&](int iBlock) {
             algorithmFPType * x_clusters = tlsTask.local();
             DAAL_CHECK_MALLOC_THR(x_clusters);
             const size_t blockSize = (iBlock == nBlocks - 1) ? n - iBlock * blockSizeDefault : blockSizeDefault;
@@ -232,35 +242,27 @@ struct PostProcessing<lloydCSR, algorithmFPType, cpu>
             DAAL_CHECK_BLOCK_STATUS_THR(assignBlock);
             int * assignments = assignBlock.get();
 
-            const char transa           = 'n';
-            const DAAL_INT _n           = blockSize;
-            const DAAL_INT _p           = p;
-            const DAAL_INT _c           = nClusters;
-            const algorithmFPType alpha = 1.0;
-            const algorithmFPType beta  = 0.0;
-            const char matdescra[6]     = { 'G', 0, 0, 'F', 0, 0 };
-
-            SpBlasInst<algorithmFPType, cpu>::xxcsrmm(&transa, &_n, &_c, &_p, &alpha, matdescra, data, (DAAL_INT *)colIdx, (DAAL_INT *)rowIdx,
-                                                      inClusters, &_p, &beta, x_clusters, &_n);
+            csrRowsTimesCentroids<algorithmFPType, cpu>(blockSize, nClusters, data, colIdx, rowIdx, centroidsT.get(), x_clusters);
 
             for (size_t i = 0; i < blockSize; i++)
             {
-                algorithmFPType minGoalVal = clustersSq[0] - x_clusters[i];
-                size_t minIdx              = 0;
+                const algorithmFPType * const products = x_clusters + i * nClusters;
+                algorithmFPType minGoalVal             = clustersSq[0] - products[0];
+                size_t minIdx                          = 0;
 
                 for (size_t j = 0; j < nClusters; j++)
                 {
-                    if (minGoalVal > clustersSq[j] - x_clusters[i + j * blockSize])
+                    if (minGoalVal > clustersSq[j] - products[j])
                     {
-                        minGoalVal = clustersSq[j] - x_clusters[i + j * blockSize];
+                        minGoalVal = clustersSq[j] - products[j];
                         minIdx     = j;
                     }
                 }
                 assignments[i] = minIdx;
             }
         });
-        DAAL_CHECK_SAFE_STATUS();
         tlsTask.reduce([](algorithmFPType * array) { service_scalable_free<algorithmFPType, cpu>(array); });
+        DAAL_CHECK_SAFE_STATUS();
         return Status();
     }
 
@@ -275,11 +277,26 @@ struct PostProcessing<lloydCSR, algorithmFPType, cpu>
         algorithmFPType * goalLocalData = goalLocal.get();
         DAAL_CHECK_MALLOC(goalLocalData);
 
+        // Per-cluster ||c_k||^2, needed to account for the (0 - c_{a,j})^2
+        // terms coming from features that are not stored in the sparse row.
+        TArrayScalable<algorithmFPType, cpu> clSq(nClusters);
+        DAAL_CHECK(clSq.get(), services::ErrorMemoryAllocationFailed);
+        for (size_t k = 0; k < nClusters; k++)
+        {
+            algorithmFPType sum(0);
+            PRAGMA_OMP_SIMD_ARGS(reduction(+ : sum))
+            for (size_t j = 0; j < p; j++)
+            {
+                sum += inClusters[k * p + j] * inClusters[k * p + j];
+            }
+            clSq[k] = sum;
+        }
+
         CSRNumericTableIface * ntDataCsr = dynamic_cast<CSRNumericTableIface *>(const_cast<NumericTable *>(ntData));
         DAAL_CHECK(ntDataCsr, services::ErrorEmptyCSRNumericTable);
 
         SafeStatus safeStat;
-        daal::threader_for(nBlocks, nBlocks, [&](const int iBlock) {
+        daal::threader_for(nBlocks, 1, [&](const int iBlock) {
             const size_t blockSize = (iBlock == nBlocks - 1) ? n - iBlock * blockSizeDefault : blockSizeDefault;
 
             ReadRowsCSR<algorithmFPType, cpu> dataBlock(ntDataCsr, iBlock * blockSizeDefault, blockSize);
@@ -300,15 +317,27 @@ struct PostProcessing<lloydCSR, algorithmFPType, cpu>
                 const size_t jFinish = rowIdx[k + 1] - 1;
 
                 const size_t assk = assignments[k];
-                PRAGMA_VECTOR_UNALIGNED
+                // ||x - c||^2 = ||x||^2 - 2 * <x, c> + ||c||^2.
+                // In CSR, x_j = 0 for indices j not in nnz(row), so both ||x||^2 and <x, c>
+                // reduce to sums over the stored entries; ||c||^2 is over all p features.
+                // Unlike the dense path (which sums squared differences and is therefore
+                // non-negative by construction), this expanded form can yield a slightly
+                // negative value due to floating-point cancellation, so clip to zero.
+                algorithmFPType rowGoal = algorithmFPType(0);
+                PRAGMA_OMP_SIMD_ARGS(reduction(+ : rowGoal))
                 for (size_t j = jStart; j < jFinish; j++)
                 {
-                    const size_t m = colIdx[j] - 1;
-                    goal += (data[j] - inClusters[assk * p + m]) * (data[j] - inClusters[assk * p + m]);
+                    const size_t m          = colIdx[j] - 1;
+                    const algorithmFPType c = inClusters[assk * p + m];
+                    const algorithmFPType x = data[j];
+                    rowGoal += x * x - algorithmFPType(2) * x * c;
                 }
+                algorithmFPType rowSq = rowGoal + clSq[assk];
+                if (rowSq < algorithmFPType(0)) rowSq = algorithmFPType(0);
+                goal += rowSq;
             } /* for (size_t k = 0; k < blockSize; k++) */
             goalLocalData[iBlock] = goal;
-        }); /* daal::threader_for( nBlocks, nBlocks, [=](int k) */
+        }); /* daal::threader_for( nBlocks, 1, [=](int k) */
         DAAL_CHECK_SAFE_STATUS();
 
         objectiveFunction = algorithmFPType(0);

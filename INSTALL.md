@@ -17,7 +17,7 @@
 
 # Installation from Sources
 
-## Installation with `conda-build` (`Linux-x86_64`-only)
+## Installation with `conda-build` (`Linux*-x86_64`-only)
 
 You can build and install oneDAL using few simple command with `conda` environment manager.
 It automatically creates temporal environments for building and testing of oneDAL and outputs
@@ -59,6 +59,9 @@ Required Software:
 * BLAS and LAPACK libraries - both provided by oneMKL
 * oneTBB library (repository contains script to download it)
 * oneDPL library
+* [LLVM 22.1.8](https://github.com/llvm/llvm-project/releases/download/llvmorg-22.1.8/LLVM-22.1.8-woa64.exe) or later (Windows\*-arm64 only)
+* CMake 4.4.0+ (Windows\*-arm64 only)
+* Ninja 1.13.2+ (Windows\*-arm64 only)
 * Microsoft Visual Studio\* (Windows\* only)
 * [MSYS2](http://msys2.github.io) (Windows\* only)
 * `make`; which can be installed using MSYS2 on Windows\* as follows:
@@ -66,6 +69,8 @@ Required Software:
         pacman -S msys/make
 
 For details, see [System Requirements for oneDAL](https://www.intel.com/content/www/us/en/developer/articles/system-requirements/system-requirements-for-oneapi-data-analytics-library.html).
+
+_Note: LLVM must be installed to build oneDAL in Windows\*-arm64._
 
 Note: the Intel(R) oneAPI components listed here can be installed together through the oneAPI Base Toolkit bundle:
 
@@ -85,21 +90,31 @@ is available as an alternative to the manual setup.
 
         git clone https://github.com/uxlfoundation/oneDAL.git
 
-2. Set the PATH environment variable to the MSYS2\* bin directory (Windows\* only). For example:
+2. Set the PATH environment variable to the MSYS2\* and LLVM\* bin directory (Windows\*-arm64 only). For example:
 
-        set PATH=C:\msys64\usr\bin;%PATH%
+    - **Windows\*-x86**:
+
+            set PATH=C:\msys64\usr\bin;%PATH%
+
+    - **Windows\*-arm64**:
+
+            set PATH=C:\Program Files\LLVM\bin;C:\msys64\usr\bin;%PATH%
 
 3. Set the environment variables for one of the supported C/C++ compilers, such as [Intel(R)'s DPC++ compiler](https://www.intel.com/content/www/us/en/developer/tools/oneapi/dpc-compiler.html). For example:
 
-    - **Microsoft Visual Studio\* 2022**:
+    - **Microsoft Visual Studio\* 2022 (Windows\*-x86)**:
 
             call "C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Auxiliary\Build\vcvarsall.bat" x64
 
-    - **Intel(R) oneAPI DPC++/C++ Compiler 2023.2 (Linux\*)**:
+    - **Microsoft Visual Studio\* 2022 (Windows\*-arm64)**:
+
+            call "C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Auxiliary\Build\vcvarsall.bat" arm64
+
+    - **Intel(R) oneAPI DPC++/C++ Compiler 2023.2 (Linux\*-x86)**:
 
             source /opt/intel/oneapi/compiler/latest/env/vars.sh
 
-    - **Intel(R) oneAPI DPC++/C++ Compiler 2023.2 (Windows\*)**:
+    - **Intel(R) oneAPI DPC++/C++ Compiler 2023.2 (Windows\*-x86)**:
 
             call "C:\Program Files (x86)\Intel\oneAPI\compiler\latest\env\vars.bat"
 
@@ -107,20 +122,28 @@ is available as an alternative to the manual setup.
 
             source /opt/intel/oneapi/setvars.sh
 
-4. Set up MKL:
+4. Set up a BLAS/LAPACK backend. oneDAL supports Intel(R) oneMKL and OpenBLAS\* as alternative backends; set up one of them:
 
-    _Note: if you used the general oneAPI setvars script from a Base Toolkit installation, this step will not be necessary as oneMKL will already have been set up._
+    - **Intel(R) oneMKL**:
 
-    Download and install [Intel(R) oneMKL](https://www.intel.com/content/www/us/en/developer/tools/oneapi/onemkl.html).
-    Set the environment variables for for Intel(R) oneMKL. For example:
+        _Note: if you used the general oneAPI setvars script from a Base Toolkit installation, this step will not be necessary as oneMKL will already have been set up._
 
-    - **Windows\***:
+        Download and install [Intel(R) oneMKL](https://www.intel.com/content/www/us/en/developer/tools/oneapi/onemkl.html).
+        Set the environment variables for for Intel(R) oneMKL. For example:
 
-            call "C:\Program Files (x86)\Intel\oneAPI\mkl\latest\env\vars.bat" intel64
+        - **Windows\***:
 
-    - **Linux\***:
+                call "C:\Program Files (x86)\Intel\oneAPI\mkl\latest\env\vars.bat" intel64
 
-            source /opt/intel/oneapi/mkl/latest/env/vars.sh
+        - **Linux\***:
+
+                source /opt/intel/oneapi/mkl/latest/env/vars.sh
+
+    - **OpenBLAS** (required on Windows\*-arm64, where oneMKL is not available):
+
+        - OpenBLAS (Windows\*-arm64):
+
+                .ci\env\openblas.bat
 
 5. Set up oneAPI Threading Building Blocks (oneTBB):
 
@@ -129,9 +152,13 @@ is available as an alternative to the manual setup.
     Download and install [oneTBB](https://www.intel.com/content/www/us/en/developer/tools/oneapi/onetbb.html).
     Set the environment variables for for oneTBB. For example:
 
-    - oneTBB (Windows\*):
+    - oneTBB (Windows\*-x86):
 
             call "C:\Program Files (x86)\Intel\oneAPI\tbb\latest\env\vars.bat" intel64
+
+    - oneTBB (Windows\*-arm64):
+
+            .ci\env\tbb.bat
 
     - oneTBB (Linux\*):
 
@@ -142,7 +169,8 @@ is available as an alternative to the manual setup.
             ./dev/download_tbb.sh
 
 6. Set up oneDPL
-  _Note: if you used the general oneAPI setvars script from a Base Toolkit installation, this step will not be necessary as oneDPL will already have been set up._
+
+   _Note: if you used the general oneAPI setvars script from a Base Toolkit installation, this step will not be necessary as oneDPL will already have been set up._
 
     Download and install [Intel(R) oneDPL](https://www.intel.com/content/www/us/en/developer/tools/oneapi/dpc-library.html).
     Set the environment variables for for Intel(R) oneDPL. For example:
@@ -154,7 +182,6 @@ is available as an alternative to the manual setup.
     - oneDPL (Linux\*):
 
             source /opt/intel/oneapi/dpl/latest/env/vars.sh intel64
-
 
 7. Build oneDAL via command-line interface. Choose the appropriate commands based on the interface, platform, compiler, linker, memory allocator, and the optimization level you use. Interface and platform are required arguments of makefile while others are optional. Below you can find the set of examples for building oneDAL. You may use a combination of them to get the desired build configuration:
 
@@ -173,6 +200,14 @@ is available as an alternative to the manual setup.
     - oneAPI C++/DPC++ interfaces on **Windows\*** using **Intel(R) DPC++ compiler**:
 
             make -f makefile oneapi PLAT=win32e LINKER=llvm-lib
+
+    - DAAL interfaces on **Windows\*-arm64** using **Clang\***:
+
+            make -f makefile daal COMPILER=clang PLAT=winarm REQCPU=sve
+
+        _Note: You **must use clang-cl from LLVM** to build oneDAL on Windows\*-arm64. MSVC is not supported for this platform. Ensure clang-cl is installed and properly configured in your PATH before proceeding with the build.
+
+        _Note: The Arm64 reference backend does not currently have a non-SVE code path, so the build always targets `armv8-a+sve` and `REQCPU=sve` is the only supported value on this platform. As a result, the resulting binaries require a CPU with SVE support to run (this applies to both Windows\*-arm64 and Linux\*-aarch64 builds). There is currently no way to build oneDAL with only a Neon/non-SVE baseline.
 
     - oneAPI C++ interfaces on **Windows\*** using **Microsoft Visual\* C++ Compiler**:
 
@@ -231,6 +266,25 @@ It is possible to integrate various sanitizers by specifying the REQSAN flag, av
     _Note: Only available when building with the Intel DPC++ compiler on Linux operating systems_
 
             make -f makefile daal oneapi_c PLAT=lnx32e CODE_COVERAGE=yes
+
+    The equivalent Bazel build is default-off and uses a typed Boolean flag:
+
+            bazel build //:release --code_coverage=true
+
+    It is supported only on Linux when the detected host compiler ID is `icx`
+    or `icpx`, and applies the Make compiler options to oneDAL-owned actions only - see
+    [Make to Bazel flag reference](https://github.com/uxlfoundation/oneDAL/blob/main/dev/bazel/README.md#make--bazel-flag-reference)
+    for the per-action list.
+
+    Producing a gcov/lcov report additionally needs local action execution,
+    because the `.gcno` notes and `.gcda` counter files are not declared action
+    outputs and sandboxing discards them:
+
+            bazel test //cpp/daal/...:all --code_coverage=true --spawn_strategy=local
+
+    See [Recovering coverage data](https://github.com/uxlfoundation/oneDAL/blob/main/dev/bazel/README.md#recovering-coverage-data)
+    for where those files land, and for why this flag is unrelated to Bazel's
+    own `--collect_code_coverage` machinery.
 
 - To build oneDAL with kernel profiling information (`REQPROFILE=yes`):
 
@@ -323,22 +377,18 @@ mpiexec -n {num_processes} ./_cmake_results/{platform_name}/{example}
 
 ### Executing examples with ASAN
 
-When building oneDAL with ASAN (flags `REQSAN=address`, typically combined with `REQDBG=yes`), building and executing the generated examples requires additional steps - **assuming a Linux system** (ASAN on Windows has not been tested):
+When building oneDAL with ASAN (flags `REQSAN=address`, typically combined with `REQDBG=yes`), building and executing the generated examples requires additional steps - **assuming a Linux system** (ASan on Windows has not been tested):
 
-* Configure CMake to build the examples with the same compiler as was one for oneDAL (ICX by default) and with dynamic linkage to ASAN - e.g. by setting these flags:
+* Configure CMake to build the examples with the same compiler as was one for oneDAL (ICX by default) and with dynamic linkage to ASan:
     ```shell
     export CC=icx
     export CXX=icpx
-    export CXXFLAGS="-fsanitize=address"
-    export LDFLAGS="-shared-libasan"
+    export CFLAGS="-fsanitize=address -g" # used by CMake, even with C++
+    export CXXFLAGS="-fsanitize=address -g"
     ```
-* Create a symlink to the ASAN runtime in the same folder from where the examples are executed. ICX uses the same ASAN runtime as CLANG, so something like this should do:
+* Create a symlink to the ASan runtime in the same folder from where the examples are executed. ICX uses the same ASAN runtime as CLANG, so something like this should do:
     ```shell
     ln -s $(clang -print-file-name=libclang_rt.asan-x86_64.so) libclang_rt.asan.so
-    ```
-* Use the verbose mode in oneDAL when executing examples (otherwise ASAN won't produce prints):
-    ```shell
-    export ONEDAL_VERBOSE=1
     ```
 
 Putting it all together, the earlier snippets for executing the examples but with ASAN enabled should look like this:
@@ -347,13 +397,28 @@ Putting it all together, the earlier snippets for executing the examples but wit
 cd daal/latest/examples/daal/cpp
 mkdir -p build
 cd build
-CC=icx CXX=icpx CXXFLAGS="-fsanitize=address" LDFLAGS="-shared-libasan" cmake ..
+CC=icx CXX=icpx CFLAGS="-fsanitize=address -g" CXXFLAGS="-fsanitize=address -g" LDFLAGS="-shared-libasan" cmake ..
 make -j$(nproc)
 ln -s $(clang -print-file-name=libclang_rt.asan-x86_64.so) libclang_rt.asan.so
-ONEDAL_VERBOSE=1 ./_cmake_results/intel_intel64_so/adaboost_dense_batch
+./_cmake_results/intel_intel64_so/adaboost_dense_batch
 ```
 
-_Be aware that ASAN is known to generate many false-positive reports of memory leaks when used with oneDAL._
+Alternatively, one may use `$LD_PRELOAD` instead to load the ASan runtime:
+```shell
+LD_PRELOAD="$(icx -print-file-name=libclang_rt.asan.so)" ./_cmake_results/intel_intel64_so/adaboost_dense_batch
+```
+
+Note that different compilers will require different ASan runtimes - for example, if using GCC to build oneDAL:
+```shell
+cd daal/latest/examples/daal/cpp
+mkdir -p build
+cd build
+CC=gcc CXX=g++ CFLAGS="-fsanitize=address -g" CXXFLAGS="-fsanitize=address -g" cmake ..
+make -j$(nproc)
+LD_PRELOAD="$(gcc -print-file-name=libasan.so)" ./_cmake_results/intel_intel64_so/adaboost_dense_batch
+```
+
+_Be aware that ASan is known to generate many false-positive reports of memory leaks when used with oneDAL._
 
 ## Conda Development Environment Setup
 
@@ -376,6 +441,7 @@ conda install -c conda-forge \
     onedpl-devel `# required oneDPL package` \
     mkl mkl-devel mkl-static mkl-dpcpp mkl-devel-dpcpp `# required MKL packages` \
     cmake `# required to build the examples only` \
+    pre-commit `# optional: install if you want to use the pre-commit clang-format hook` \
     impi-devel impi_rt `# required to build the samples only`
 ```
 

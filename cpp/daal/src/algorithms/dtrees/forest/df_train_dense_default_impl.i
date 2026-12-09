@@ -33,6 +33,8 @@
 #include "src/services/service_defines.h"
 #include "src/algorithms/distributions/uniform/uniform_kernel.h"
 #include "src/algorithms/dtrees/forest/df_hyperparameter_impl.h"
+#include "src/data_management/service_numeric_table.h"
+#include "src/externals/service_lapack.h"
 
 using namespace daal::algorithms::dtrees::training::internal;
 using namespace daal::algorithms::internal;
@@ -47,6 +49,70 @@ namespace training
 {
 namespace internal
 {
+// Rescale weights to max == 1: the fit should depend only on relative weights, but
+// the weighted-variance / impurity-decrease math is sensitive to absolute magnitude.
+template <typename algorithmFPType, CpuType cpu>
+services::SharedPtr<NumericTable> normalizeWeights(const NumericTable * weights, services::Status & s)
+{
+    services::SharedPtr<NumericTable> empty;
+    if (!weights) return empty;
+
+    const size_t nRows = weights->getNumberOfRows();
+    if (!nRows) return empty;
+
+    ReadRows<algorithmFPType, cpu> srcBlock(const_cast<NumericTable *>(weights), 0, nRows);
+    s |= srcBlock.status();
+    if (!s) return empty;
+    const algorithmFPType * src = srcBlock.get();
+
+    algorithmFPType maxWeight = 0;
+    PRAGMA_OMP_SIMD_ARGS(reduction(max : maxWeight))
+    for (size_t i = 0; i < nRows; ++i)
+    {
+        maxWeight = src[i] > maxWeight ? src[i] : maxWeight;
+    }
+    if (!(maxWeight > 0)) return empty;
+
+    services::SharedPtr<HomogenNumericTableCPU<algorithmFPType, cpu> > normalized =
+        HomogenNumericTableCPU<algorithmFPType, cpu>::create(1, nRows, &s);
+    if (!s) return empty;
+
+    WriteOnlyRows<algorithmFPType, cpu> dstBlock(normalized.get(), 0, nRows);
+    s |= dstBlock.status();
+    if (!s) return empty;
+    algorithmFPType * dst = dstBlock.get();
+
+    // Copy then divide in place via rscl (correctly-rounded division, also scale-invariant).
+    // The single-threaded xxrscl avoids nested threading inside the parallel tree build.
+    const DAAL_INT n    = static_cast<DAAL_INT>(nRows);
+    const DAAL_INT incx = 1;
+    services::internal::tmemcpy<algorithmFPType, cpu>(dst, src, nRows);
+    daal::internal::LapackInst<algorithmFPType, cpu>::xxrscl(&n, &maxWeight, dst, &incx);
+    return normalized;
+}
+
+// Each tree and each OOB row reads responses as algorithmFPType. Returns the table to read them
+// from: y itself (not owned) when it already has that type, otherwise a copy converted once per fit.
+template <typename algorithmFPType, CpuType cpu>
+services::SharedPtr<NumericTable> convertResponses(const NumericTable * y, services::Status & s)
+{
+    const services::SharedPtr<NumericTable> original(const_cast<NumericTable *>(y), services::EmptyDeleter());
+    if (!y || dynamic_cast<const HomogenNumericTable<algorithmFPType> *>(y)) return original;
+
+    const size_t nRows = y->getNumberOfRows();
+    const size_t nCols = y->getNumberOfColumns();
+    if (!nRows || !nCols) return original;
+
+    ReadRows<algorithmFPType, cpu> srcBlock(const_cast<NumericTable *>(y), 0, nRows);
+    s |= srcBlock.status();
+    if (!s) return original;
+
+    services::SharedPtr<HomogenNumericTableCPU<algorithmFPType, cpu> > converted =
+        HomogenNumericTableCPU<algorithmFPType, cpu>::create(nCols, nRows, &s);
+    if (!s) return original;
+    services::internal::tmemcpy<algorithmFPType, cpu>(converted->getArray(), srcBlock.get(), nRows * nCols);
+    return converted;
+}
 
 //////////////////////////////////////////////////////////////////////////////////////////
 // Service class, it uses to keep information about nodes
@@ -164,99 +230,95 @@ class TreeThreadCtxBase
 {
 public:
     typedef double intermSummFPType;
-    TreeThreadCtxBase(algorithmFPType * _varImp = nullptr) : varImp(_varImp), varImpVariance(nullptr), nTrees(0), oobBuf(nullptr) {}
+    TreeThreadCtxBase(algorithmFPType * _varImp = nullptr) : varImp(_varImp), varImpPerTree(nullptr), nTrees(0), oobBuf(nullptr) {}
     ~TreeThreadCtxBase()
     {
-        if (varImpVariance) service_free<algorithmFPType, cpu>(varImpVariance);
         if (oobBuf) service_free<byte, cpu>(oobBuf);
     }
-    void finalizeVarImp(training::VariableImportanceMode mode, size_t nVars);
+    services::Status finalizeVarImp(training::VariableImportanceMode mode, size_t nVars);
 
-protected:
-    bool init(const decision_forest::training::Parameter & par, const NumericTable * x)
+    algorithmFPType * varImpOfTree(size_t iTree, size_t nVars) const { return varImpPerTree + iTree * nVars; }
+
+    // Contexts that sum the OOB predictions after training override these
+    static constexpr bool oobPredictedInTask = true;
+    void recordOOBRows(size_t /*iTree*/, const IndexType * /*aInd*/, size_t /*n*/) {}
+    template <typename ModelType>
+    services::Status predictOOB(const ModelType & /*md*/, const NumericTable * /*x*/, const dtrees::internal::FeatureTypes & /*featTypes*/)
     {
-        if (par.varImportance == training::MDA_Scaled)
-        {
-            varImpVariance = service_calloc<algorithmFPType, cpu>(x->getNumberOfColumns());
-            DAAL_CHECK_STATUS_VAR(varImpVariance);
-        }
-        return true;
+        return services::Status();
     }
 
-    void reduceTo(training::VariableImportanceMode mode, TreeThreadCtxBase & other, size_t nVars, size_t nSamples) const
+protected:
+    // Thread contexts share the per-fit state of the main context
+    void init(const TreeThreadCtxBase & main)
     {
-        // Reduces tls variable importance results
-        if (varImp)
-        {
-            if (mode == training::MDI)
-            {
-                for (size_t i = 0; i < nVars; ++i) other.varImp[i] += varImp[i];
-            }
-            else
-            {
-                const algorithmFPType div  = algorithmFPType(1) / algorithmFPType(other.nTrees + nTrees);
-                const algorithmFPType n1   = algorithmFPType(nTrees) * div;
-                const algorithmFPType n2   = algorithmFPType(other.nTrees) * div;
-                const algorithmFPType div2 = algorithmFPType(nTrees * other.nTrees) * div;
-                for (size_t i = 0; i < nVars; ++i)
-                {
-                    const algorithmFPType newM = varImp[i] * n1 + other.varImp[i] * n2;
-                    if (varImpVariance)
-                    {
-                        const algorithmFPType deltaM = varImp[i] - other.varImp[i];
-                        const algorithmFPType v1     = varImpVariance[i];
-                        const algorithmFPType v2     = other.varImpVariance[i];
-                        const algorithmFPType v      = v1 + v2 + deltaM * deltaM * div2;
-                        other.varImpVariance[i]      = v;
-                    }
-                    other.varImp[i] = newM;
-                }
-            }
-        }
-        other.nTrees += nTrees;
+        varImpPerTree = main.varImpPerTree;
+        nTrees        = main.nTrees;
     }
 
 public:
-    algorithmFPType * varImp;
-    algorithmFPType * varImpVariance;
+    algorithmFPType * varImp;        // main context only, result row
+    algorithmFPType * varImpPerTree; // nTrees x nVars, row i is written by the task that builds tree i
     size_t nTrees;
     byte * oobBuf;
 };
 
 //////////////////////////////////////////////////////////////////////////////////////////
-// Finalizes calculation of variable importance results
+// Finalizes calculation of variable importance results. The per-tree contributions are
+// reduced in tree order, so the result does not depend on the number of threads.
 //////////////////////////////////////////////////////////////////////////////////////////
 template <typename algorithmFPType, CpuType cpu>
-void TreeThreadCtxBase<algorithmFPType, cpu>::finalizeVarImp(training::VariableImportanceMode mode, size_t nVars)
+services::Status TreeThreadCtxBase<algorithmFPType, cpu>::finalizeVarImp(training::VariableImportanceMode mode, size_t nVars)
 {
-    if (mode == training::MDA_Scaled)
+    DAAL_ASSERT(varImp && varImpPerTree);
+    TArrayCalloc<intermSummFPType, cpu> mean(nVars);
+    DAAL_CHECK_MALLOC(mean.get());
+    if (mode == training::MDI)
     {
-        //average over all trees and scale by its variance
-        if (nTrees > 1)
+        for (size_t t = 0; t < nTrees; ++t)
         {
-            const algorithmFPType div = 1. / algorithmFPType(nTrees);
+            const algorithmFPType * row = varImpOfTree(t, nVars);
+            for (size_t i = 0; i < nVars; ++i) mean[i] += row[i];
+        }
+        //average over all trees
+        const intermSummFPType div = 1. / intermSummFPType(nTrees);
+        for (size_t i = 0; i < nVars; ++i) varImp[i] = mean[i] * div;
+    }
+    else
+    {
+        //mean and sum of squared deviations of the per-tree permutation errors (Welford)
+        TArrayCalloc<intermSummFPType, cpu> m2(nVars);
+        DAAL_CHECK_MALLOC(m2.get());
+        for (size_t t = 0; t < nTrees; ++t)
+        {
+            const algorithmFPType * row = varImpOfTree(t, nVars);
+            const intermSummFPType div  = 1. / intermSummFPType(t + 1);
             for (size_t i = 0; i < nVars; ++i)
             {
-                varImpVariance[i] *= div;
-                if (isPositive<algorithmFPType, cpu>(varImpVariance[i]))
-                    varImp[i] /= daal::internal::MathInst<algorithmFPType, cpu>::sSqrt(varImpVariance[i] * div);
+                const intermSummFPType delta = row[i] - mean[i];
+                mean[i] += div * delta;
+                m2[i] += delta * (row[i] - mean[i]);
+            }
+        }
+        if (mode == training::MDA_Raw)
+        {
+            for (size_t i = 0; i < nVars; ++i) varImp[i] = mean[i];
+        }
+        else if (nTrees > 1)
+        {
+            //scale the mean by its standard error
+            const intermSummFPType div = 1. / intermSummFPType(nTrees);
+            for (size_t i = 0; i < nVars; ++i)
+            {
+                const intermSummFPType var = m2[i] * div;
+                varImp[i] =
+                    isPositive<intermSummFPType, cpu>(var) ? mean[i] / daal::internal::MathInst<intermSummFPType, cpu>::sSqrt(var * div) : mean[i];
             }
         }
         else
         {
-            PRAGMA_OMP_SIMD
-            PRAGMA_VECTOR_ALWAYS
-            for (size_t i = 0; i < nVars; ++i)
-            {
-                varImp[i] = 0;
-            }
+            services::internal::service_memset_seq<algorithmFPType, cpu>(varImp, algorithmFPType(0), nVars);
         }
-    }
-    else if (mode == training::MDI)
-    {
-        const algorithmFPType div = 1. / algorithmFPType(nTrees);
-        //average over all trees
-        for (size_t i = 0; i < nVars; ++i) varImp[i] *= div;
     }
 
 #if ENABLE_VAR_IMP_NORMALIZATION
@@ -271,39 +333,29 @@ void TreeThreadCtxBase<algorithmFPType, cpu>::finalizeVarImp(training::VariableI
             const algorithmFPType val = daal::internal::MathInst<algorithmFPType, cpu>::sFabs(varImp[i]);
             maxVal                    = daal::internal::MathInst<algorithmFPType, cpu>::sMax(maxVal, val);
         }
-        if (!isPositive<algorithmFPType, cpu>(maxVal)) return;
+        if (!isPositive<algorithmFPType, cpu>(maxVal)) return services::Status();
         const algorithmFPType div = 1. / maxVal;
-        for (size_t i = 0; i < nVars; varImp[i++] *= div)
-            ;
+        for (size_t i = 0; i < nVars; varImp[i++] *= div);
     }
     else
     {
         sum = 1. / sum;
-        for (size_t i = 0; i < nVars; varImp[i++] *= sum)
-            ;
+        for (size_t i = 0; i < nVars; varImp[i++] *= sum);
     }
 #endif
+    return services::Status();
 }
 
 template <typename algorithmFPType, CpuType cpu, class Ctx>
-Ctx * createTlsContext(const NumericTable * x, const Parameter & par, size_t nClasses)
+Ctx * createTlsContext(const NumericTable * x, const Parameter & par, size_t nClasses, const Ctx & mainCtx)
 {
-    const size_t szVarImp = (par.varImportance == decision_forest::training::none ? 0 : x->getNumberOfColumns() * sizeof(algorithmFPType));
-    size_t szCtx          = sizeof(Ctx);
-    if (szCtx % sizeof(algorithmFPType)) szCtx = sizeof(algorithmFPType) * (1 + (szCtx / sizeof(algorithmFPType)));
-    const size_t sz = szCtx + szVarImp;
-    byte * ptr      = service_scalable_calloc<byte, cpu>(sz);
-    Ctx * ctx       = new (ptr) Ctx();
-    if (ctx)
+    Ctx * ctx = new Ctx();
+    if (!ctx) return nullptr;
+    if (!ctx->init(par, x, nClasses, mainCtx))
     {
-        if (szVarImp) ctx->varImp = (algorithmFPType *)(ptr + szCtx);
-        if (!ctx->init(par, x, nClasses))
-        {
-            //allocation of extra data hasn't succeeded
-            ctx->~Ctx();
-            service_scalable_free<byte, cpu>(ptr);
-            return nullptr;
-        }
+        //allocation of extra data hasn't succeeded
+        delete ctx;
+        return nullptr;
     }
     return ctx;
 }
@@ -361,7 +413,7 @@ services::Status copyBinIndex(const size_t nRows, const size_t nCols, const Inde
     const size_t nBlocks     = ((nThreads < nRows) ? nThreads : 1);
     const size_t sizeOfBlock = nRows / nBlocks + !!(nRows % nBlocks);
 
-    daal::threader_for(nBlocks, nBlocks, [&](size_t iBlock) {
+    daal::threader_for(nBlocks, 1, [&](size_t iBlock) {
         const size_t iStart = iBlock * sizeOfBlock;
         const size_t iEnd   = (((iBlock + 1) * sizeOfBlock > nRows) ? nRows : iStart + sizeOfBlock);
 
@@ -406,17 +458,22 @@ services::Status computeImpl(const NumericTable * x, const NumericTable * y, con
     //set of auxiliary data used by single thread or a target for reduction by multiple threads
     typedef typename TaskType::ThreadCtxType Ctx;
     Ctx mainCtx(varImpBD.get());
+    mainCtx.nTrees = par.nTrees;
+    TArrayCalloc<algorithmFPType, cpu> varImpPerTree;
+    if (par.varImportance != decision_forest::training::none)
+    {
+        DAAL_OVERFLOW_CHECK_BY_MULTIPLICATION(size_t, par.nTrees, nFeatures);
+        varImpPerTree.reset(par.nTrees * nFeatures);
+        DAAL_CHECK_MALLOC(varImpPerTree.get());
+        mainCtx.varImpPerTree = varImpPerTree.get();
+    }
     DAAL_CHECK(mainCtx.init(par, x, nClasses), ErrorMemoryAllocationFailed);
-
-    if (mainCtx.varImp)
-        //initialize its data
-        daal::services::internal::service_memset<algorithmFPType, cpu>(mainCtx.varImp, 0, nFeatures);
 
     //use tls in case of multiple threads
     const bool bThreaded = (threader_get_max_threads_number() > 1) && (par.nTrees > 1);
     daal::tls<Ctx *> tlsCtx([&]() -> Ctx * {
         //in case of single thread no need to allocate
-        return (bThreaded ? createTlsContext<algorithmFPType, cpu, Ctx>(x, par, nClasses) : &mainCtx);
+        return (bThreaded ? createTlsContext<algorithmFPType, cpu, Ctx>(x, par, nClasses, mainCtx) : &mainCtx);
     });
     daal::tls<TaskType *> tlsTask([&]() -> TaskType * {
         //in case of single thread no need to allocate
@@ -427,6 +484,8 @@ services::Status computeImpl(const NumericTable * x, const NumericTable * y, con
     engines::internal::ParallelizationTechnique technique = engines::internal::family;
     selectParallelizationTechnique<cpu>(par, technique);
     engines::internal::Params<cpu> params(par.nTrees);
+    // Engines without family streams (all but mt2203) position each tree's stream by skip-ahead or
+    // leapfrog. The ref RNG backend skips ahead with a linear `discard`, so large forests pay for it.
     for (size_t i = 0; i < par.nTrees; i++)
     {
         params.nSkip[i] = i * par.nTrees * x->getNumberOfRows() * (par.featuresPerNode + 1);
@@ -439,7 +498,7 @@ services::Status computeImpl(const NumericTable * x, const NumericTable * y, con
     services::internal::TArray<size_t, cpu> numElems(par.nTrees);
 
     daal::SafeStatus safeStat;
-    daal::threader_for(par.nTrees, par.nTrees, [&](size_t i) {
+    daal::threader_for(par.nTrees, 1, [&](size_t i) {
         if (!safeStat.ok()) return;
         TaskType * task = tlsTask.local();
         DAAL_CHECK_MALLOC_THR(task);
@@ -447,7 +506,7 @@ services::Status computeImpl(const NumericTable * x, const NumericTable * y, con
         numElems[i]                    = 0;
         auto engineImpl                = dynamic_cast<engines::internal::BatchBaseImpl *>(engines[i].get());
         DAAL_CHECK_THR(engineImpl, ErrorEngineNotSupported);
-        services::Status s = task->run(engineImpl, pTree, numElems[i]);
+        services::Status s = task->run(i, engineImpl, pTree, numElems[i]);
         DAAL_CHECK_STATUS_THR(s);
         if (pTree)
         {
@@ -458,9 +517,8 @@ services::Status computeImpl(const NumericTable * x, const NumericTable * y, con
     tlsCtx.reduce([&](Ctx * ctx) -> void {
         if (ctx && bThreaded)
         {
-            ctx->reduceTo(par.varImportance, mainCtx, nFeatures, nRows);
-            ctx->~Ctx();
-            service_scalable_free<byte, cpu>((byte *)ctx);
+            ctx->reduceTo(mainCtx, nRows);
+            delete ctx;
         }
     });
     tlsTask.parallel_reduce([&](TaskType * task) -> void {
@@ -474,7 +532,7 @@ services::Status computeImpl(const NumericTable * x, const NumericTable * y, con
 
     //finalize results computation
     //variable importance
-    if (varImpBD.get()) mainCtx.finalizeVarImp(par.varImportance, nFeatures);
+    if (varImpBD.get()) DAAL_CHECK_STATUS_VAR(mainCtx.finalizeVarImp(par.varImportance, nFeatures));
 
     //OOB error
     if (par.resultsToCompute
@@ -499,6 +557,7 @@ services::Status computeImpl(const NumericTable * x, const NumericTable * y, con
         WriteOnlyRows<algorithmFPType, cpu> oobErrPrediction(res.oobErrorPrediction, 0, nRows);
         if (par.resultsToCompute & computeOutOfBagErrorPrediction) DAAL_CHECK_BLOCK_STATUS(oobErrPrediction);
 
+        DAAL_CHECK_STATUS_VAR(mainCtx.predictOOB(md, x, featTypes));
         s = mainCtx.finalizeOOBError(y, oobErr.get(), oobErrPerObs.get(), oobErrAccuracy.get(), oobErrR2.get(), oobErrDecisionFunction.get(),
                                      oobErrPrediction.get());
     }
@@ -512,10 +571,10 @@ template <typename algorithmFPType, typename BinIndexType, typename DataHelper, 
 class TrainBatchTaskBase
 {
 public:
-    typedef TreeThreadCtxBase<algorithmFPType, cpu> ThreadCtxType;
+    typedef typename DataHelper::ThreadCtxType ThreadCtxType;
     using intermSummFPType = typename ThreadCtxType::intermSummFPType;
 
-    services::Status run(engines::internal::BatchBaseImpl * engineImpl, dtrees::internal::Tree *& pTree, size_t & numElems);
+    services::Status run(size_t iTree, engines::internal::BatchBaseImpl * engineImpl, dtrees::internal::Tree *& pTree, size_t & numElems);
 
 protected:
     typedef dtrees::internal::TVector<algorithmFPType, cpu> algorithmFPTypeArray;
@@ -537,6 +596,7 @@ protected:
           _nFeatureBufs(1), //for sequential processing
           _featHelper(featTypes),
           _threadCtx(threadCtx),
+          _iTree(0),
           _accuracy(daal::services::internal::EpsilonVal<algorithmFPType>::get()),
           _minSamplesSplit(2),
           _minWeightLeaf(0.),
@@ -546,7 +606,8 @@ protected:
           _memorySavingMode(false),
           _hyperparameter(hyperparameter)
     {
-        if (_impurityThreshold < _accuracy) _impurityThreshold = _accuracy;
+        if (_impurityThreshold < daal::services::internal::EpsilonVal<intermSummFPType>::get())
+            _impurityThreshold = daal::services::internal::EpsilonVal<intermSummFPType>::get();
 
         _memorySavingMode = indexedFeatures == nullptr;
         const daal::algorithms::decision_forest::training::interface2::Parameter * algParameter =
@@ -588,9 +649,9 @@ protected:
     typename DataHelper::NodeType::Base * buildBestFirst(services::Status & s, size_t iStart, size_t n, size_t level,
                                                          typename DataHelper::ImpurityData & curImpurity, bool & bUnorderedFeaturesUsed,
                                                          size_t nClasses, intermSummFPType totalWeights);
+    // Computes item's own best candidate split and checks whether it's a structural leaf
     template <typename WorkItem>
-    typename DataHelper::NodeType::Base * buildNode(const size_t level, const size_t nClasses, size_t & remainingSplitNodes, WorkItem & item,
-                                                    typename DataHelper::ImpurityData & impurity);
+    void buildNode(const size_t level, const size_t nClasses, WorkItem & item, typename DataHelper::ImpurityData & impurity);
 
     intermSummFPType * featureBuf(size_t iBuf) const
     {
@@ -632,8 +693,7 @@ protected:
                                         IndexType & iBestFeature, typename DataHelper::TSplitData & split, intermSummFPType totalWeights);
     NodeSplitResult simpleSplit(size_t iStart, const typename DataHelper::ImpurityData & curImpurity, IndexType & iFeatureBest,
                                 typename DataHelper::TSplitData & split);
-    void addImpurityDecrease(IndexType iFeature, size_t n, const typename DataHelper::ImpurityData & curImpurity,
-                             const typename DataHelper::TSplitData & split);
+    void addImpurityDecrease(IndexType iFeature, intermSummFPType impurityDecrease);
 
     void featureValuesToBuf(size_t iFeature, algorithmFPType * featureVal, IndexType * aIdx, size_t n)
     {
@@ -673,6 +733,7 @@ protected:
     algorithmFPType _accuracy;
     intermSummFPType _impurityThreshold;
     ThreadCtxType & _threadCtx;
+    size_t _iTree; //index of the tree being built, set by run()
     size_t _nClasses;
     size_t * _numElems;
     size_t _minSamplesSplit;
@@ -686,9 +747,10 @@ protected:
 
 template <typename algorithmFPType, typename BinIndexType, typename DataHelper, typename HyperparameterType, CpuType cpu>
 services::Status TrainBatchTaskBase<algorithmFPType, BinIndexType, DataHelper, HyperparameterType, cpu>::run(
-    engines::internal::BatchBaseImpl * engineImpl, dtrees::internal::Tree *& pTree, size_t & numElems)
+    size_t iTree, engines::internal::BatchBaseImpl * engineImpl, dtrees::internal::Tree *& pTree, size_t & numElems)
 {
     const size_t maxFeatures = nFeatures();
+    _iTree                   = iTree;
     _nConstFeature           = 0;
     _numElems                = &numElems;
     _helper.engineImpl       = engineImpl;
@@ -769,7 +831,6 @@ services::Status TrainBatchTaskBase<algorithmFPType, BinIndexType, DataHelper, H
     {
         //to prevent memory leak in case of general allocator
         _tree.reset(nd, bUnorderedFeaturesUsed);
-        _threadCtx.nTrees++;
     }
 
     if (s
@@ -826,7 +887,7 @@ typename DataHelper::NodeType::Base * TrainBatchTaskBase<algorithmFPType, BinInd
 
         // check impurity decrease
         if (split.totalWeights * split.impurityDecrease < _minImpurityDecrease) return makeLeaf(_aSample.get() + iStart, n, curImpurity, nClasses);
-        if (_par.varImportance == training::MDI) addImpurityDecrease(iFeature, n, curImpurity, split);
+        if (_par.varImportance == training::MDI) addImpurityDecrease(iFeature, split.impurityDecrease);
         typename DataHelper::NodeType::Base * left =
             buildDepthFirst(s, iStart, split.nLeft, level + 1, split.left, bUnorderedFeaturesUsed, nClasses, split.leftWeights);
 
@@ -888,58 +949,70 @@ typename DataHelper::NodeType::Base * TrainBatchTaskBase<algorithmFPType, BinInd
 
 template <typename algorithmFPType, typename BinIndexType, typename DataHelper, typename HyperparameterType, CpuType cpu>
 template <typename WorkItem>
-typename DataHelper::NodeType::Base * TrainBatchTaskBase<algorithmFPType, BinIndexType, DataHelper, HyperparameterType, cpu>::buildNode(
-    const size_t level, const size_t nClasses, size_t & remainingSplitNodes, WorkItem & item, typename DataHelper::ImpurityData & impurity)
+void TrainBatchTaskBase<algorithmFPType, BinIndexType, DataHelper, HyperparameterType, cpu>::buildNode(const size_t level, const size_t nClasses,
+                                                                                                       WorkItem & item,
+                                                                                                       typename DataHelper::ImpurityData & impurity)
 {
-    typename DataHelper::TSplitData split;
-    IndexType iFeature;
+    item.impurity = impurity;
 
-    if (!remainingSplitNodes || terminateCriteria(item.n, item.level, impurity, item.totalWeights))
+    if (terminateCriteria(item.n, item.level, impurity, item.totalWeights))
     {
-        return makeLeaf(_aSample.get() + item.start, item.n, impurity, nClasses);
+        item.isLeaf    = true;
+        item.finalNode = makeLeaf(_aSample.get() + item.start, item.n, impurity, nClasses);
+        return;
     }
 
+    typename DataHelper::TSplitData split;
+    IndexType iFeature;
     NodeSplitResult split_result = findBestSplit(level, item.start, item.n, impurity, iFeature, split, item.totalWeights);
     DAAL_ASSERT(split_result.status.ok());
     if (split_result.bSplitSucceeded)
     {
-        const intermSummFPType imp     = impurity.var;
-        const intermSummFPType impLeft = split.left.var;
+        const intermSummFPType imp                     = impurity.var;
+        const intermSummFPType impLeft                 = split.left.var;
+        const size_t nLeft                             = split.nLeft;
+        const intermSummFPType leftWeights             = split.leftWeights;
+        const intermSummFPType rightWeights            = item.totalWeights - leftWeights;
+        typename DataHelper::ImpurityData impurityLeft = split.left;
 
-        // check impurity decrease
-        intermSummFPType improve = imp * item.totalWeights - impLeft * item.leftWeights - (item.totalWeights - item.leftWeights) * (imp - impLeft);
-        if (improve < _minImpurityDecrease)
+        /* The split information can be converted from the left-side of the split
+           to the right-side without accessing the raw data by using the cost function
+           values, weights, and number of elements from the parent node and new left
+           node. This is faster but accumulates floating point arithmetic error.
+           When the right-side is a single value, the raw value can be directly
+           used and the cost function can be immediately calculated. This removes
+           the error for single-element right nodes and is important in unlimited-
+           depth decision forest fits. The if statement separates these two
+           methods and checks for single element right splits.*/
+        if (item.n - nLeft != 1)
         {
-            return makeLeaf(_aSample.get() + item.start, item.n, impurity, nClasses);
+            _helper.convertLeftImpToRight(item.n, impurity, split);
         }
         else
         {
-            if (_par.varImportance == training::MDI)
-            {
-                addImpurityDecrease(iFeature, item.n, impurity, split);
-            }
+            _helper.singleSwap(_aSample.get()[item.start + nLeft], split);
+        }
+        const intermSummFPType impRight = split.left.var;
 
-            item.nLeft        = split.nLeft;
-            item.leftWeights  = split.leftWeights;
-            item.improvement  = improve;
-            item.impurityLeft = split.left;
-            _helper.convertLeftImpToRight(item.n, impurity, split);
-            item.impurityRight = split.left;
-
-            if (!(item.node = makeSplit(iFeature, split.featureValue, split.featureUnordered, nullptr, nullptr, impurity.var)))
-            {
-                return nullptr;
-            }
-
-            item.isLeaf = false;
-            item.featureUnordered |= bool(split.featureUnordered);
-            item.node->count = item.n;
-            --remainingSplitNodes;
-            return item.node;
+        const intermSummFPType improve = imp * item.totalWeights - impLeft * leftWeights - impRight * rightWeights;
+        if (improve >= _minImpurityDecrease)
+        {
+            item.isLeaf                    = false;
+            item.nLeft                     = nLeft;
+            item.leftWeights               = leftWeights;
+            item.improvement               = improve;
+            item.impurityLeft              = impurityLeft;
+            item.impurityRight             = split.left;
+            item.iFeature                  = iFeature;
+            item.featureValue              = split.featureValue;
+            item.nodeSplitFeatureUnordered = split.featureUnordered;
+            item.impurityDecrease          = split.impurityDecrease;
+            return;
         }
     }
 
-    return makeLeaf(_aSample.get() + item.start, item.n, impurity, nClasses);
+    item.isLeaf    = true;
+    item.finalNode = makeLeaf(_aSample.get() + item.start, item.n, impurity, nClasses);
 }
 
 template <typename algorithmFPType, typename BinIndexType, typename DataHelper, typename HyperparameterType, CpuType cpu>
@@ -958,9 +1031,17 @@ typename DataHelper::NodeType::Base * TrainBatchTaskBase<algorithmFPType, BinInd
         intermSummFPType improvement;
         intermSummFPType leftWeights;
         intermSummFPType totalWeights;
+        intermSummFPType impurityDecrease;
+        typename DataHelper::ImpurityData impurity {};
         typename DataHelper::ImpurityData impurityLeft {};
         typename DataHelper::ImpurityData impurityRight {};
-        typename DataHelper::NodeType::Split * node;
+        typename DataHelper::NodeType::Base * finalNode;
+        // The address where this item's final node is written once it is decided:
+        // &parentNode->kid[0|1] for a child, &baseNode for the root.
+        typename DataHelper::NodeType::Base ** kidAddressInParentNode;
+        IndexType iFeature;
+        algorithmFPType featureValue;
+        bool nodeSplitFeatureUnordered; // whether the item's own candidate split feature is unordered
 
         WorkItem()
             : isLeaf(true),
@@ -972,7 +1053,12 @@ typename DataHelper::NodeType::Base * TrainBatchTaskBase<algorithmFPType, BinInd
               improvement(0.0),
               leftWeights(0.),
               totalWeights(0.),
-              node(nullptr)
+              impurityDecrease(0.),
+              finalNode(nullptr),
+              kidAddressInParentNode(nullptr),
+              iFeature(0),
+              featureValue(0),
+              nodeSplitFeatureUnordered(false)
         {}
 
         WorkItem(bool featureUnordered, size_t start, size_t n, size_t level, intermSummFPType totalWeights)
@@ -985,30 +1071,43 @@ typename DataHelper::NodeType::Base * TrainBatchTaskBase<algorithmFPType, BinInd
               improvement(0.0),
               leftWeights(0.),
               totalWeights(totalWeights),
-              node(nullptr)
+              impurityDecrease(0.),
+              finalNode(nullptr),
+              kidAddressInParentNode(nullptr),
+              iFeature(0),
+              featureValue(0),
+              nodeSplitFeatureUnordered(false)
         {}
 
         WorkItem & operator=(const WorkItem & src)
         {
             if (src.isLeaf)
             {
-                improvement = 0.0;
-                isLeaf      = true;
+                improvement            = 0.0;
+                isLeaf                 = true;
+                finalNode              = src.finalNode;
+                kidAddressInParentNode = src.kidAddressInParentNode;
                 return *this;
             }
 
-            isLeaf           = src.isLeaf;
-            featureUnordered = src.featureUnordered;
-            start            = src.start;
-            n                = src.n;
-            nLeft            = src.nLeft;
-            level            = src.level;
-            improvement      = src.improvement;
-            impurityLeft     = src.impurityLeft;
-            impurityRight    = src.impurityRight;
-            node             = src.node;
-            leftWeights      = src.leftWeights;
-            totalWeights     = src.totalWeights;
+            isLeaf                    = src.isLeaf;
+            featureUnordered          = src.featureUnordered;
+            start                     = src.start;
+            n                         = src.n;
+            nLeft                     = src.nLeft;
+            level                     = src.level;
+            improvement               = src.improvement;
+            impurity                  = src.impurity;
+            impurityLeft              = src.impurityLeft;
+            impurityRight             = src.impurityRight;
+            leftWeights               = src.leftWeights;
+            totalWeights              = src.totalWeights;
+            impurityDecrease          = src.impurityDecrease;
+            finalNode                 = src.finalNode;
+            kidAddressInParentNode    = src.kidAddressInParentNode;
+            iFeature                  = src.iFeature;
+            featureValue              = src.featureValue;
+            nodeSplitFeatureUnordered = src.nodeSplitFeatureUnordered;
 
             return *this;
         }
@@ -1021,13 +1120,13 @@ typename DataHelper::NodeType::Base * TrainBatchTaskBase<algorithmFPType, BinInd
     }
     size_t remainingSplitNodes = _maxLeafNodes - 1;
 
-    // Create base
-    WorkItem base(bUnorderedFeaturesUsed, iStart, n, level, totalWeights);
-    typename DataHelper::NodeType::Base * baseNode =
-        TrainBatchTaskBase<algorithmFPType, BinIndexType, DataHelper, HyperparameterType, cpu>::buildNode(level, nClasses, remainingSplitNodes, base,
-                                                                                                          curImpurity);
+    typename DataHelper::NodeType::Base * baseNode = nullptr;
 
-    DAAL_ASSERT(baseNode);
+    // Create base, its final node is the root of the tree
+    WorkItem base(bUnorderedFeaturesUsed, iStart, n, level, totalWeights);
+    base.kidAddressInParentNode = &baseNode;
+    TrainBatchTaskBase<algorithmFPType, BinIndexType, DataHelper, HyperparameterType, cpu>::buildNode(level, nClasses, base, curImpurity);
+
     s = binaryHeap.push(base);
     if (!s.ok())
     {
@@ -1037,34 +1136,75 @@ typename DataHelper::NodeType::Base * TrainBatchTaskBase<algorithmFPType, BinInd
     while (!binaryHeap.empty())
     {
         WorkItem & src = binaryHeap.pop();
+
         if (src.isLeaf)
         {
+            // Node cannot be a split node due to stopping criterias.
+            *src.kidAddressInParentNode = src.finalNode;
             continue;
         }
 
-        // create leftChild
-        WorkItem leftChild(src.featureUnordered, src.start, src.nLeft, src.level + 1, src.leftWeights);
-        src.node->kid[0] = TrainBatchTaskBase<algorithmFPType, BinIndexType, DataHelper, HyperparameterType, cpu>::buildNode(
-            src.level + 1, nClasses, remainingSplitNodes, leftChild, src.impurityLeft);
+        // Read after the push() calls below, which overwrite src's slot in the heap
+        // array (and may reallocate it), so copy it out first. Every other field
+        // is consumed before then and can be read straight off src.
+        typename DataHelper::NodeType::Base ** const kidAddressInParentNode = src.kidAddressInParentNode;
 
-        // create rightChild
-        WorkItem rightChild(src.featureUnordered, src.start + src.nLeft, src.n - src.nLeft, src.level + 1, src.totalWeights - src.leftWeights);
-        src.node->kid[1] = TrainBatchTaskBase<algorithmFPType, BinIndexType, DataHelper, HyperparameterType, cpu>::buildNode(
-            src.level + 1, nClasses, remainingSplitNodes, rightChild, src.impurityRight);
+        const bool childFeatureUnordered = src.featureUnordered || bool(src.nodeSplitFeatureUnordered);
 
-        DAAL_ASSERT(src.node->kid[0]);
-        DAAL_ASSERT(src.node->kid[1]);
-        s = binaryHeap.push(leftChild);
-        if (!s.ok())
+        typename DataHelper::NodeType::Base * committedNode = nullptr;
+        if (remainingSplitNodes)
         {
-            return nullptr;
+            // Convert current node to split node as leaf budget allows it.
+            --remainingSplitNodes;
+
+            bUnorderedFeaturesUsed |= bool(src.nodeSplitFeatureUnordered);
+
+            if (_par.varImportance == training::MDI)
+            {
+                addImpurityDecrease(src.iFeature, src.impurityDecrease);
+            }
+
+            typename DataHelper::NodeType::Split * splitNode =
+                makeSplit(src.iFeature, src.featureValue, src.nodeSplitFeatureUnordered, nullptr, nullptr, src.impurity.var);
+            if (!splitNode)
+            {
+                return nullptr;
+            }
+            splitNode->count = src.n;
+
+            WorkItem leftChild(childFeatureUnordered, src.start, src.nLeft, src.level + 1, src.leftWeights);
+            TrainBatchTaskBase<algorithmFPType, BinIndexType, DataHelper, HyperparameterType, cpu>::buildNode(src.level + 1, nClasses, leftChild,
+                                                                                                              src.impurityLeft);
+            leftChild.kidAddressInParentNode = &splitNode->kid[0];
+
+            WorkItem rightChild(childFeatureUnordered, src.start + src.nLeft, src.n - src.nLeft, src.level + 1, src.totalWeights - src.leftWeights);
+            TrainBatchTaskBase<algorithmFPType, BinIndexType, DataHelper, HyperparameterType, cpu>::buildNode(src.level + 1, nClasses, rightChild,
+                                                                                                              src.impurityRight);
+            rightChild.kidAddressInParentNode = &splitNode->kid[1];
+
+            committedNode = splitNode;
+
+            // Note that these pushes might invalidate src reference
+            s = binaryHeap.push(leftChild);
+            if (!s.ok())
+            {
+                return nullptr;
+            }
+            s = binaryHeap.push(rightChild);
+            if (!s.ok())
+            {
+                return nullptr;
+            }
         }
-        s = binaryHeap.push(rightChild);
-        if (!s.ok())
+        else
         {
-            return nullptr;
+            // Leaf budget exhausted
+            committedNode = makeLeaf(_aSample.get() + src.start, src.n, src.impurity, nClasses);
         }
+
+        *kidAddressInParentNode = committedNode;
     }
+    DAAL_ASSERT(baseNode);
     return baseNode;
 }
 
@@ -1143,6 +1283,8 @@ NodeSplitResult TrainBatchTaskBase<algorithmFPType, BinIndexType, DataHelper, Hy
     RNGsInst<IndexType, cpu> rng;
     /* index for swapping samples in Fisher-Yates sampling */
     IndexType swapIdx;
+    /* aIdx is still ordered by the feature of the best non-indexed split */
+    bool aIdxHoldsBestSplit = false;
 
     for (size_t i = 0; i < maxFeatures && nVisitedFeature < _nFeaturesPerNode; ++i)
     {
@@ -1215,6 +1357,7 @@ NodeSplitResult TrainBatchTaskBase<algorithmFPType, BinIndexType, DataHelper, Hy
         {
             algorithmFPType * featBuf = featureBufFPType() + iStart; //single thread
             featureValuesToBuf(iFeature, featBuf, aIdx, n);
+            aIdxHoldsBestSplit = false;
             if (featBuf[n - 1] - featBuf[0] <= _accuracy) //all values of the feature are the same
                 continue;
 #ifdef DEBUG_CHECK_IMPURITY
@@ -1226,10 +1369,13 @@ NodeSplitResult TrainBatchTaskBase<algorithmFPType, BinIndexType, DataHelper, Hy
                 continue;
             idxFeatureValueBestSplit = -1;
             iBestSplit               = i;
+            aIdxHoldsBestSplit       = true;
             split.copyTo(bestSplit);
             DAAL_ASSERT(bestSplit.iStart < n);
             DAAL_ASSERT(bestSplit.iStart + bestSplit.nLeft <= n);
-            if (i + 1 < _nFeaturesPerNode || split.featureUnordered) services::internal::tmemcpy<IndexType, cpu>(bestSplitIdx, aIdx, n);
+            // Constant features do not count as visited, so a later feature may re-sort aIdx.
+            const bool lastPass = (nVisitedFeature >= _nFeaturesPerNode) || (i + 1 >= maxFeatures);
+            if (!lastPass || split.featureUnordered) services::internal::tmemcpy<IndexType, cpu>(bestSplitIdx, aIdx, n);
 #ifdef DEBUG_CHECK_IMPURITY
             _helper.checkImpurity(aIdx, bestSplit.nLeft, bestSplit.left);
 #endif
@@ -1278,18 +1424,17 @@ NodeSplitResult TrainBatchTaskBase<algorithmFPType, BinIndexType, DataHelper, Hy
         }
     }
     else
-        bCopyToIdx = (iBestSplit + 1 < _nFeaturesPerNode); //if iBestSplit is the last considered feature
-                                                           //then aIdx already contains the best split, no need to copy
+        bCopyToIdx = !aIdxHoldsBestSplit; //restore the saved order only if a later feature re-sorted aIdx
     if (bCopyToIdx) services::internal::tmemcpy<IndexType, cpu>(aIdx, bestSplitIdx, n);
     return { st, true };
 }
 
 template <typename algorithmFPType, typename BinIndexType, typename DataHelper, typename HyperparameterType, CpuType cpu>
-void TrainBatchTaskBase<algorithmFPType, BinIndexType, DataHelper, HyperparameterType, cpu>::addImpurityDecrease(
-    IndexType iFeature, size_t n, const typename DataHelper::ImpurityData & curImpurity, const typename DataHelper::TSplitData & split)
+void TrainBatchTaskBase<algorithmFPType, BinIndexType, DataHelper, HyperparameterType, cpu>::addImpurityDecrease(IndexType iFeature,
+                                                                                                                 intermSummFPType impurityDecrease)
 {
-    DAAL_ASSERT(_threadCtx.varImp);
-    if (!isZero<intermSummFPType, cpu>(split.impurityDecrease)) _threadCtx.varImp[iFeature] += split.impurityDecrease;
+    DAAL_ASSERT(_threadCtx.varImpPerTree);
+    if (!isZero<intermSummFPType, cpu>(impurityDecrease)) _threadCtx.varImpOfTree(_iTree, nFeatures())[iFeature] += impurityDecrease;
 }
 
 template <typename algorithmFPType, typename BinIndexType, typename DataHelper, typename HyperparameterType, CpuType cpu>
@@ -1302,29 +1447,25 @@ services::Status TrainBatchTaskBase<algorithmFPType, BinIndexType, DataHelper, H
     DAAL_CHECK_MALLOC(oobIndices.get());
     _helper.getOOBIndices(oobIndices.get());
     const bool bMDA(_par.varImportance == training::MDA_Raw || _par.varImportance == training::MDA_Scaled);
-    if (_par.resultsToCompute
-            & (computeOutOfBagError | computeOutOfBagErrorPerObservation | computeOutOfBagErrorAccuracy | computeOutOfBagErrorR2
-               | computeOutOfBagErrorDecisionFunction | computeOutOfBagErrorPrediction)
-        || bMDA)
+    const bool bOOBResults(_par.resultsToCompute
+                           & (computeOutOfBagError | computeOutOfBagErrorPerObservation | computeOutOfBagErrorAccuracy | computeOutOfBagErrorR2
+                              | computeOutOfBagErrorDecisionFunction | computeOutOfBagErrorPrediction));
+    if (bOOBResults) _threadCtx.recordOOBRows(_iTree, oobIndices.get(), nOOB);
+    if ((bOOBResults && ThreadCtxType::oobPredictedInTask) || bMDA)
     {
         const algorithmFPType oobError = computeOOBError(t, nOOB, oobIndices.get());
         if (bMDA)
         {
             TArray<IndexType, cpu> permutation(nOOB);
             DAAL_CHECK_MALLOC(permutation.get());
-            for (size_t i = 0; i < nOOB; permutation[i] = i, ++i)
-                ;
-            const size_t nTrees         = _threadCtx.nTrees;
-            const intermSummFPType div1 = 1.0 / static_cast<intermSummFPType>(nTrees);
-            for (size_t i = 0, n = nFeatures(); i < n; ++i)
+            for (size_t i = 0; i < nOOB; permutation[i] = i, ++i);
+            const size_t n           = nFeatures();
+            algorithmFPType * varImp = _threadCtx.varImpOfTree(_iTree, n);
+            for (size_t i = 0; i < n; ++i)
             {
                 shuffle<cpu>(_helper.engineImpl->getState(), nOOB, permutation.get());
                 const algorithmFPType permOOBError = computeOOBErrorPerm(t, nOOB, oobIndices.get(), permutation.get(), i);
-                const algorithmFPType diff         = (permOOBError - oobError);
-                //_threadCtx.varImp[i] is a mean of diff among all the trees
-                const intermSummFPType delta = diff - _threadCtx.varImp[i]; //old mean
-                _threadCtx.varImp[i] += div1 * delta;
-                if (_threadCtx.varImpVariance) _threadCtx.varImpVariance[i] += delta * (diff - _threadCtx.varImp[i]); //new mean
+                varImp[i]                          = permOOBError - oobError;
             }
         }
     }
@@ -1374,10 +1515,10 @@ algorithmFPType TrainBatchTaskBase<algorithmFPType, BinIndexType, DataHelper, Hy
     //compute prediction error on each OOB row and get its mean online formulae (Welford)
     //TODO: can be threader_for() block
     ReadRows<algorithmFPType, cpu> x(const_cast<NumericTable *>(_data), aInd[0], 1);
-    intermSummFPType mean = _helper.predictionError(t, x.get(), _resp, aInd[0], _threadCtx.oobBuf);
+    intermSummFPType mean = _helper.predictionError(t, x.get(), _resp, aInd[0], _threadCtx);
     for (size_t i = 1; i < n; ++i)
     {
-        intermSummFPType val = _helper.predictionError(t, x.set(const_cast<NumericTable *>(_data), aInd[i], 1), _resp, aInd[i], _threadCtx.oobBuf);
+        intermSummFPType val = _helper.predictionError(t, x.set(const_cast<NumericTable *>(_data), aInd[i], 1), _resp, aInd[i], _threadCtx);
         mean += (val - mean) / static_cast<intermSummFPType>(i + 1);
     }
     return mean;

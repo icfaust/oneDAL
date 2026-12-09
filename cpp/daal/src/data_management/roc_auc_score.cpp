@@ -51,14 +51,14 @@ services::Status rocAucScoreImpl(const NumericTablePtr & truePrediction, const N
     DAAL_CHECK_BLOCK_STATUS(testPredictionBlock);
     const DataType * const testPredictionPtr = testPredictionBlock.get();
 
-    daal::threader_for(nBlocks, nBlocks, [&](const size_t iBlock) {
+    daal::threader_for(nBlocks, 1, [&](const size_t iBlock) {
         const size_t blockBegin = iBlock * blockSizeDefault;
         const size_t blockSize  = (iBlock == nBlocks - 1) ? nElements - blockBegin : blockSizeDefault;
 
         for (size_t i = 0; i < blockSize; ++i)
         {
             const size_t idx   = blockBegin + i;
-            predict[idx].value = testPredictionPtr[idx];
+            predict[idx].key   = testPredictionPtr[idx];
             predict[idx].index = idx;
         }
     });
@@ -73,7 +73,7 @@ services::Status rocAucScoreImpl(const NumericTablePtr & truePrediction, const N
     while (i < nElements)
     {
         size_t j = i;
-        while ((j < (nElements - 1)) && (predict[j].value == predict[j + 1].value))
+        while ((j < (nElements - 1)) && (predict[j].key == predict[j + 1].key))
         {
             j++;
         }

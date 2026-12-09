@@ -34,6 +34,7 @@ function show_help_text {
 --platform:Explicitly pass the platform. This is the same as is passed to the top-level oneDAL build script
 --cross-compile:Indicates whether cross-compilation is being performed
 --jobs:The number of parallel threads to use for test building
+--examples:Comma-separated name patterns; only the matching examples are built and run
 '
 }
 
@@ -82,6 +83,10 @@ while [[ $# -gt 0 ]]; do
         ;;
         --jobs)
         jobs="$2"
+        shift
+        ;;
+        --examples)
+        examples_list="$2"
         shift
         ;;
         --help)
@@ -146,6 +151,24 @@ elif [ "${OS}" == "mac" ]; then
 else
     echo "Error not supported OS: ${OS}"
     exit 1
+fi
+
+if [[ "${interface}" == *"/mpi" ]]; then
+    # The MPI samples launch every rank on the runner itself, so shared memory
+    # and tcp are the only fabrics they need. Some cloud runners (e.g. Azure
+    # VMs with a MANA paravirtualized NIC) nevertheless expose a device under
+    # /sys/class/infiniband, which Intel MPI's OFI autoselect picks up as a
+    # PSM3/verbs device. Opening the endpoint then fails ("Unable to create UD
+    # QP on mana_0") and MPI_Init aborts before the sample runs. Probing with
+    # fi_info does not distinguish those hosts: the provider enumerates fine
+    # and only the endpoint open fails. So pin libfabric to tcp instead, unless
+    # the caller has already selected a provider explicitly.
+    if [ -z "${FI_PROVIDER:-}" ]; then
+        export FI_PROVIDER=tcp
+        echo "Pinning libfabric to FI_PROVIDER=${FI_PROVIDER} for MPI ${TEST_KIND}"
+    else
+        echo "Keeping caller-provided FI_PROVIDER=${FI_PROVIDER} for MPI ${TEST_KIND}"
+    fi
 fi
 
 if [[ -n "${jobs}" ]]; then
@@ -224,6 +247,8 @@ for link_mode in "${link_modes[@]}"; do
         else
             mkdir Build
         fi
+        # A failed earlier configuration skips the cleanup below and would leave its executables here.
+        rm -rf _cmake_results
 
         if [ "${backend}" == "ref" ] ; then
             ref_backend="ON"
@@ -242,6 +267,10 @@ for link_mode in "${link_modes[@]}"; do
             -DONEDAL_LINK="${link_mode}"
             -DREF_BACKEND="${ref_backend}"
             -DOPENRNG_BACKEND="${openrng_backend}")
+
+        if [ "${TEST_KIND}" == "examples" ] && [ -n "${examples_list}" ] ; then
+            cmake_options+=(-DEXAMPLES_LIST="${examples_list}")
+        fi
 
         if [ "${cross_compile}" == "yes" ] ; then
             # Set the cmake toolchain file to set up the cross-compilation

@@ -17,6 +17,16 @@
 load("@onedal//dev/bazel:repos.bzl", "repos")
 
 tbb_repo = repos.prebuilt_libs_repo_rule(
+    root_env_var = "TBBROOT",
+    # Pinned in requirements_lock.txt.
+    pypi_packages = [
+        "tbb",
+        "tbb-devel",
+    ],
+    win_pypi_packages = [
+        "tbb",
+        "tbb-devel",
+    ],
     includes = [
         "include",
     ],
@@ -27,16 +37,15 @@ tbb_repo = repos.prebuilt_libs_repo_rule(
         "lib/libtbbmalloc.so.2",
     ],
     build_template = "@onedal//dev/bazel/deps:tbb.tpl.BUILD",
-    win_includes = [
-        "include",
-    ],
+    # Globbed to pick up the `_debug` variants of an -MDd build where shipped; tbb_win.tpl.BUILD
+    # names them, so a debug-CRT build without them still fails.
     win_libs = [
-        "lib/tbb12.lib",
-        "lib/tbbmalloc.lib",
+        "lib/tbb12*.lib",
+        "lib/tbbmalloc*.lib",
     ],
     win_bins = [
-        "bin/tbb12.dll",
-        "bin/tbbmalloc.dll",
+        "bin/tbb12*.dll",
+        "bin/tbbmalloc*.dll",
     ],
     win_build_template = "@onedal//dev/bazel/deps:tbb_win.tpl.BUILD",
 )

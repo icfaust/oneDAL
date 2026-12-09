@@ -17,6 +17,11 @@
 load("@onedal//dev/bazel:repos.bzl", "repos")
 
 dpl_repo = repos.prebuilt_libs_repo_rule(
+    root_env_var = "DPL_ROOT",
+    # Pinned in requirements_lock.txt.
+    pypi_packages = [
+        "onedpl-devel",
+    ],
     includes = [
         "include",
     ],

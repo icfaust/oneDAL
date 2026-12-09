@@ -215,7 +215,7 @@ TEST("Can get row slice on host - 2") {
     auto arr3 = array<std::int64_t>::wrap(column3.data(), count);
 
     std::vector<std::int16_t> column4(count);
-    std::iota(column4.begin(), column4.end(), 4l);
+    std::iota(column4.begin(), column4.end(), std::int16_t{ 4 });
     auto arr4 = array<std::int16_t>::wrap(column4.data(), count);
 
     auto table = heterogen_table::wrap(chunked_array<std::uint64_t>(arr0),
@@ -241,7 +241,7 @@ TEST("Can get column slice on host") {
     const std::int64_t count = GENERATE(201, 678, 999);
 
     std::vector<float> column0(count);
-    std::iota(column0.begin(), column0.end(), 0);
+    std::iota(column0.begin(), column0.end(), 0.f);
     auto arr0 = array<float>::wrap(column0.data(), count);
 
     std::vector<double> column1(count);
@@ -253,7 +253,7 @@ TEST("Can get column slice on host") {
     auto arr2 = array<std::int64_t>::wrap(column2.data(), count);
 
     std::vector<std::uint16_t> column3(count);
-    std::iota(column3.begin(), column3.end(), 0);
+    std::iota(column3.begin(), column3.end(), std::uint16_t{ 0 });
     auto arr3 = array<std::uint16_t>::wrap(column3.data(), count);
 
     auto table = heterogen_table::wrap(chunked_array<float>(arr0),
@@ -336,7 +336,6 @@ TEST("Can get row slice from heterogen to shared") {
     DECLARE_TEST_POLICY(policy);
     auto& q = policy.get_queue();
 
-    constexpr auto host = sycl::usm::alloc::host;
     constexpr auto device = sycl::usm::alloc::device;
     constexpr auto shared = sycl::usm::alloc::shared;
 
@@ -350,15 +349,14 @@ TEST("Can get row slice from heterogen to shared") {
     std::iota(begin(arr3), end(arr3), std::int8_t(0));
     chunked_array<std::int8_t> chunked2(arr3);
 
-    auto arr4 = array<std::uint16_t>::empty(q, 20, host);
+    // All columns of a heterogen table must share the same allocation kind.
+    auto arr4 = array<std::uint16_t>::empty(q, 20, shared);
     std::iota(begin(arr4), end(arr4), std::uint16_t(0));
     chunked_array<std::uint16_t> chunked3(arr4);
 
-    auto arr5 = array<std::int32_t>::empty(q, 20, host);
+    auto arr5 = array<std::int32_t>::empty(q, 20, shared);
     std::iota(begin(arr5), end(arr5), std::int32_t(0l));
-    auto arr6 = array<std::int32_t>::empty(q, 20, device);
-    /* Copying to device */ detail::copy(arr6, arr5);
-    chunked_array<std::int32_t> chunked4(arr6);
+    chunked_array<std::int32_t> chunked4(arr5);
 
     auto table = heterogen_table::wrap( //
         chunked1,
@@ -384,7 +382,6 @@ TEST("Can get column slice from heterogen to shared") {
     DECLARE_TEST_POLICY(policy);
     auto& q = policy.get_queue();
 
-    constexpr auto host = sycl::usm::alloc::host;
     constexpr auto device = sycl::usm::alloc::device;
     constexpr auto shared = sycl::usm::alloc::shared;
 
@@ -398,15 +395,14 @@ TEST("Can get column slice from heterogen to shared") {
     std::iota(begin(arr1), end(arr1), std::int16_t(0));
     chunked_array<std::int16_t> chunked1(arr1);
 
-    auto arr2 = array<std::uint16_t>::empty(q, count, host);
+    // All columns of a heterogen table must share the same allocation kind.
+    auto arr2 = array<std::uint16_t>::empty(q, count, shared);
     std::iota(begin(arr2), end(arr2), std::uint16_t(0));
     chunked_array<std::uint16_t> chunked2(arr2);
 
-    auto arr3 = array<std::int32_t>::empty(q, count, host);
+    auto arr3 = array<std::int32_t>::empty(q, count, shared);
     std::iota(begin(arr3), end(arr3), std::int32_t(0l));
-    auto arr4 = array<std::int32_t>::empty(q, count, device);
-    /* Copying to device */ detail::copy(arr4, arr3);
-    chunked_array<std::int32_t> chunked3(arr4);
+    chunked_array<std::int32_t> chunked3(arr3);
 
     auto table = heterogen_table::wrap( //
         chunked0,

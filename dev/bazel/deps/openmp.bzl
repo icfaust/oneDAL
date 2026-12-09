@@ -15,11 +15,18 @@
 #===============================================================================
 
 load("@onedal//dev/bazel:repos.bzl", "repos")
+load("@onedal//dev/bazel/deps:gcc.bzl", "LIBGOMP")
 
+# GNU OpenMP (libgomp), required by the MKL `gnu_thread` layer. Pinned with the
+# conda-forge gcc in gcc.bzl.
 openmp_repo = repos.prebuilt_libs_repo_rule(
-    includes = [
-        "include",
+    root_env_var = "GOMPROOT",
+    archives = [
+        # The .conda package already unpacks into the required layout.
+        LIBGOMP,
     ],
+    # The runtime package has no headers; nothing includes omp.h from it.
+    includes = [],
     libs = [
         "lib/libgomp.so*",
     ],

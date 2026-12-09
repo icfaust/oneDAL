@@ -15,6 +15,7 @@
 *******************************************************************************/
 
 #include "oneapi/dal/algo/covariance/test/fixture.hpp"
+#include "oneapi/dal/test/engine/tables.hpp"
 
 namespace oneapi::dal::covariance::test {
 
@@ -37,7 +38,8 @@ public:
                                descriptor_t cov_desc) {
         const table data = input.get_table(this->get_policy(), input_table_id);
         dal::covariance::partial_compute_result<> partial_result;
-        auto input_table = split_table_by_rows<double>(data, blocks_count_);
+        auto input_table =
+            te::split_table_by_rows<float_t>(this->get_policy(), data, blocks_count_);
         for (std::int64_t i = 0; i < blocks_count_; ++i) {
             partial_result = this->partial_compute(cov_desc, partial_result, input_table[i]);
         }
@@ -46,32 +48,6 @@ public:
     }
 
 private:
-    template <typename Float>
-    std::vector<dal::table> split_table_by_rows(const dal::table& t, std::int64_t split_count) {
-        ONEDAL_ASSERT(0l < split_count);
-        ONEDAL_ASSERT(split_count <= t.get_row_count());
-
-        const std::int64_t row_count = t.get_row_count();
-        const std::int64_t column_count = t.get_column_count();
-        const std::int64_t block_size_regular = row_count / split_count;
-        const std::int64_t block_size_tail = row_count % split_count;
-
-        std::vector<dal::table> result(split_count);
-
-        std::int64_t row_offset = 0;
-        for (std::int64_t i = 0; i < split_count; i++) {
-            const std::int64_t tail = std::int64_t(i + 1 == split_count) * block_size_tail;
-            const std::int64_t block_size = block_size_regular + tail;
-
-            const auto row_range = dal::range{ row_offset, row_offset + block_size };
-            const auto block = dal::row_accessor<const Float>{ t }.pull(row_range);
-            result[i] = dal::homogen_table::wrap(block, block_size, column_count);
-            row_offset += block_size;
-        }
-
-        return result;
-    }
-
     std::int64_t blocks_count_;
 };
 
@@ -116,6 +92,45 @@ TEMPLATE_LIST_TEST_M(covariance_online_test,
     // Homogen floating point type is the same as algorithm's floating point type
     const auto input_data_table_id = this->get_homogen_table_id();
     this->online_general_checks(input, input_data_table_id, cov_desc);
+}
+
+// finalize_compute must leave the partial result as it was, so it can be finalized again
+// or extended with more blocks.
+TEMPLATE_LIST_TEST_M(covariance_online_test,
+                     "covariance finalize twice on the same partial result",
+                     "[covariance][integration][online]",
+                     covariance_types) {
+    SKIP_IF(this->not_float64_friendly());
+    using Float = std::tuple_element_t<0, TestType>;
+    using Method = std::tuple_element_t<1, TestType>;
+    const int64_t nBlocks = GENERATE(1, 3);
+    const bool assume_centered = GENERATE(true, false);
+
+    const auto desc = covariance::descriptor<Float, Method, covariance::task::compute>()
+                          .set_result_options(covariance::result_options::cov_matrix |
+                                              covariance::result_options::cor_matrix |
+                                              covariance::result_options::means)
+                          .set_assume_centered(assume_centered);
+    const te::dataframe input = te::dataframe_builder{ 6, 3 }.fill_normal(0, 1, 7777).build();
+    const table data = input.get_table(this->get_policy(), this->get_homogen_table_id());
+
+    dal::covariance::partial_compute_result<> partial;
+    for (const auto& block : te::split_table_by_rows<Float>(this->get_policy(), data, nBlocks)) {
+        partial = this->partial_compute(desc, partial, block);
+    }
+    const auto n_rows = te::copy_table_values<Float>(partial.get_partial_n_rows());
+    const auto crossproduct = te::copy_table_values<Float>(partial.get_partial_crossproduct());
+    const auto sums = te::copy_table_values<Float>(partial.get_partial_sum());
+
+    const auto first = this->finalize_compute(desc, partial);
+    REQUIRE(te::copy_table_values<Float>(partial.get_partial_n_rows()) == n_rows);
+    REQUIRE(te::copy_table_values<Float>(partial.get_partial_crossproduct()) == crossproduct);
+    REQUIRE(te::copy_table_values<Float>(partial.get_partial_sum()) == sums);
+
+    const auto second = this->finalize_compute(desc, partial);
+    te::check_if_table_content_equal<Float>(second.get_cov_matrix(), first.get_cov_matrix());
+    te::check_if_table_content_equal<Float>(second.get_cor_matrix(), first.get_cor_matrix());
+    te::check_if_table_content_equal<Float>(second.get_means(), first.get_means());
 }
 
 } // namespace oneapi::dal::covariance::test

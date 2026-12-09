@@ -16,6 +16,10 @@
 
 #include "oneapi/dal/algo/decision_forest/test/fixture.hpp"
 
+#include <cmath>
+#include <limits>
+#include <random>
+
 namespace oneapi::dal::decision_forest::test {
 
 template <typename TestType>
@@ -281,7 +285,10 @@ DF_BATCH_CLS_TEST_NIGHTLY_EXT("df cls oob per observation flow") {
     const auto error_metric_mode_val =
         error_metric_mode::out_of_bag_error | error_metric_mode::out_of_bag_error_per_observation;
     const std::int64_t features_per_node_val = GENERATE_COPY(0, 4);
-    const double observations_per_tree_fraction_val = GENERATE_COPY(1.0, 0.5);
+    const double observations_per_tree_fraction_val = GENERATE_COPY(1.0, 0.5, 1.2);
+
+    std::cout << "observation per tree fraction: " << observations_per_tree_fraction_val
+              << std::endl;
 
     auto desc = this->get_default_descriptor();
 
@@ -322,14 +329,121 @@ DF_BATCH_CLS_TEST("df cls base check with default params and train weights") {
     const auto [data, data_test, class_count, checker_list] =
         this->get_cls_dataframe_weighted_base();
 
+    const double observations_per_tree_fraction_val = GENERATE_COPY(1.0, 0.5, 1.2);
+
     auto desc = this->get_default_descriptor();
 
     desc.set_class_count(class_count);
+    desc.set_observations_per_tree_fraction(observations_per_tree_fraction_val);
 
     const auto train_result =
         this->train_weighted_base_checks(desc, data, this->get_homogen_table_id());
     const auto model = train_result.get_model();
     this->infer_base_checks(desc, data_test, this->get_homogen_table_id(), model, checker_list);
+}
+
+DF_BATCH_CLS_TEST("df cls engine type selects the random stream") {
+    SKIP_IF(this->not_available_on_device());
+    SKIP_IF(this->not_float64_friendly());
+
+    this->check_engine_type_changes_forest(engine_type::mt2203, engine_type::philox4x32x10);
+}
+
+DF_BATCH_CLS_TEST("df cls trees draw different random streams") {
+    SKIP_IF(this->not_available_on_device());
+    SKIP_IF(this->not_float64_friendly());
+
+    const auto engine = GENERATE(engine_type::mt2203,
+                                 engine_type::mcg59,
+                                 engine_type::mt19937,
+                                 engine_type::mrg32k3a,
+                                 engine_type::philox4x32x10);
+    CAPTURE(static_cast<int>(engine));
+    this->check_trees_draw_different_streams(engine);
+}
+
+DF_BATCH_CLS_TEST("df cls OOB error and importance are the same in two fits") {
+    SKIP_IF(this->not_available_on_device());
+    SKIP_IF(this->is_gpu());
+
+    this->check_two_fits_match();
+}
+
+// min_weight_fraction_in_leaf_node enforcement (classification).
+DF_BATCH_CLS_TEST("df cls min weight fraction reduces node count") {
+    SKIP_IF(this->not_available_on_device());
+    SKIP_IF(this->not_float64_friendly());
+
+    const splitter_mode splitter_mode_val =
+        GENERATE_COPY(splitter_mode::best, splitter_mode::random);
+    this->check_min_weight_fraction_reduces_node_count(splitter_mode_val);
+}
+
+// A binary feature is often constant in a small node and is skipped during feature sampling.
+// The samples must stay ordered by the best split's feature.
+DF_BATCH_CLS_TEST("df cls probabilities stay valid when constant features are skipped") {
+    SKIP_IF(this->not_available_on_device());
+    SKIP_IF(this->not_float64_friendly());
+
+    using Float = std::tuple_element_t<0, TestType>;
+    constexpr std::int64_t row_count = 300;
+    constexpr std::int64_t binary_feature_count = 1;
+    constexpr std::int64_t column_count = binary_feature_count + 2;
+    constexpr std::int64_t class_count = 3;
+
+    const splitter_mode splitter_mode_val =
+        GENERATE_COPY(splitter_mode::best, splitter_mode::random);
+    INFO("splitter mode = " +
+         std::string(splitter_mode_val == splitter_mode::best ? "best" : "random"));
+    // TODO: remove once the GPU random splitter reads all rows of a node, not only the first
+    // work-group of them.
+    SKIP_IF(this->is_gpu() && splitter_mode_val == splitter_mode::random);
+
+    std::mt19937 gen(777);
+    std::uniform_real_distribution<double> uniform(0.0, 1.0);
+    std::vector<Float> x_arr(row_count * column_count);
+    std::vector<Float> y_arr(row_count);
+    for (std::int64_t i = 0; i < row_count; ++i) {
+        for (std::int64_t j = 0; j < column_count; ++j) {
+            x_arr[i * column_count + j] =
+                j < binary_feature_count ? Float(gen() % 2) : Float(uniform(gen));
+        }
+        y_arr[i] = Float(gen() % class_count);
+    }
+    const auto x = dal::homogen_table::wrap(x_arr.data(), row_count, column_count);
+    const auto y = dal::homogen_table::wrap(y_arr.data(), row_count, 1);
+
+    auto desc = this->get_default_descriptor();
+    desc.set_class_count(class_count);
+    desc.set_tree_count(10);
+    desc.set_features_per_node(2);
+    desc.set_bootstrap(false);
+    desc.set_min_observations_in_leaf_node(1);
+    desc.set_max_bins(256);
+    desc.set_min_bin_size(1);
+    desc.set_seed(1);
+    desc.set_splitter_mode(splitter_mode_val);
+    desc.set_voting_mode(voting_mode::weighted);
+    desc.set_infer_mode(infer_mode::class_probabilities);
+
+    const auto model = this->train(desc, x, y).get_model();
+    const auto result = this->infer(desc, model, x);
+    const auto probas = row_accessor<const Float>(result.get_probabilities()).pull();
+
+    for (std::int64_t i = 0; i < row_count; ++i) {
+        CAPTURE(i);
+        double sum = 0.0;
+        for (std::int64_t c = 0; c < class_count; ++c) {
+            const double p = probas[i * class_count + c];
+            CAPTURE(c, p);
+            REQUIRE(p >= 0.0);
+            REQUIRE(p <= 1.0);
+            sum += p;
+        }
+        REQUIRE(std::abs(sum - 1.0) <= class_count * std::numeric_limits<Float>::epsilon());
+        // Without bootstrap every training row lies in its own leaf in each tree.
+        REQUIRE(probas[i * class_count + std::int64_t(y_arr[i])] > 0);
+    }
 }
 
 DF_BATCH_CLS_TEST("df cls base check with non default params") {
@@ -363,6 +477,28 @@ DF_BATCH_CLS_TEST("df cls base check with non default params") {
     this->infer_base_checks(desc, data_test, this->get_homogen_table_id(), model, checker_list);
 }
 
+DF_BATCH_CLS_TEST("df cls oob accuracy requested alone") {
+    SKIP_IF(this->is_gpu()); // the GPU kernel does not compute the OOB accuracy
+    SKIP_IF(this->not_available_on_device());
+    SKIP_IF(this->not_float64_friendly());
+
+    const auto [data, data_test, class_count, checker_list] = this->get_cls_dataframe_base();
+
+    auto desc = this->get_default_descriptor();
+
+    desc.set_class_count(class_count);
+    desc.set_error_metric_mode(error_metric_mode::out_of_bag_error_accuracy);
+
+    const auto train_result = this->train_base_checks(desc, data, this->get_homogen_table_id());
+
+    REQUIRE(train_result.get_oob_err_accuracy().has_data());
+    const double oob_accuracy =
+        dal::row_accessor<const double>(train_result.get_oob_err_accuracy()).pull()[0];
+    REQUIRE(std::isfinite(oob_accuracy));
+    REQUIRE(oob_accuracy >= 0.0);
+    REQUIRE(oob_accuracy <= 1.0);
+}
+
 // regression tests
 
 DF_BATCH_REG_TEST("df reg base check with default params") {
@@ -378,6 +514,34 @@ DF_BATCH_REG_TEST("df reg base check with default params") {
     this->infer_base_checks(desc, data_test, this->get_homogen_table_id(), model, checker_list);
 }
 
+// Reproduces the bug described in this issue:
+// https://github.com/uxlfoundation/oneDAL/issues/3648
+DF_BATCH_REG_TEST("df reg random splitter fits training data with large max_bins parameter") {
+    SKIP_IF(this->not_available_on_device());
+    SKIP_IF(this->not_float64_friendly());
+
+    // Require MSE == 0.0 on the training data.
+    [[maybe_unused]] const auto [data, data_test, checker_list] = this->get_reg_dataframe_base(0.0);
+
+    const splitter_mode splitter_mode_val =
+        GENERATE_COPY(splitter_mode::best, splitter_mode::random);
+    auto desc = this->get_default_descriptor();
+
+    desc.set_tree_count(1);
+    desc.set_bootstrap(false);
+    desc.set_min_observations_in_leaf_node(1);
+    desc.set_min_bin_size(1);
+    desc.set_max_bins(data.get_row_count());
+    desc.set_splitter_mode(splitter_mode_val);
+
+    INFO("splitter mode = " +
+         std::string(splitter_mode_val == splitter_mode::best ? "best" : "random"));
+
+    const auto train_result = this->train_base_checks(desc, data, this->get_homogen_table_id());
+    const auto model = train_result.get_model();
+    this->infer_base_checks(desc, data, this->get_homogen_table_id(), model, checker_list);
+}
+
 DF_BATCH_REG_TEST("df reg base check with default params and train weights") {
     SKIP_IF(this->not_available_on_device());
     SKIP_IF(this->not_float64_friendly());
@@ -391,6 +555,43 @@ DF_BATCH_REG_TEST("df reg base check with default params and train weights") {
         this->train_weighted_base_checks(desc, data, this->get_homogen_table_id());
     const auto model = train_result.get_model();
     this->infer_base_checks(desc, data_test, this->get_homogen_table_id(), model, checker_list);
+}
+
+DF_BATCH_REG_TEST("df reg engine type selects the random stream") {
+    SKIP_IF(this->not_available_on_device());
+    SKIP_IF(this->not_float64_friendly());
+
+    this->check_engine_type_changes_forest(engine_type::mt2203, engine_type::philox4x32x10);
+}
+
+DF_BATCH_REG_TEST("df reg trees draw different random streams") {
+    SKIP_IF(this->not_available_on_device());
+    SKIP_IF(this->not_float64_friendly());
+
+    const auto engine = GENERATE(engine_type::mt2203,
+                                 engine_type::mcg59,
+                                 engine_type::mt19937,
+                                 engine_type::mrg32k3a,
+                                 engine_type::philox4x32x10);
+    CAPTURE(static_cast<int>(engine));
+    this->check_trees_draw_different_streams(engine);
+}
+
+DF_BATCH_REG_TEST("df reg OOB error and importance are the same in two fits") {
+    SKIP_IF(this->not_available_on_device());
+    SKIP_IF(this->is_gpu());
+
+    this->check_two_fits_match();
+}
+
+// min_weight_fraction_in_leaf_node enforcement (regression).
+DF_BATCH_REG_TEST("df reg min weight fraction reduces node count") {
+    SKIP_IF(this->not_available_on_device());
+    SKIP_IF(this->not_float64_friendly());
+
+    const splitter_mode splitter_mode_val =
+        GENERATE_COPY(splitter_mode::best, splitter_mode::random);
+    this->check_min_weight_fraction_reduces_node_count(splitter_mode_val);
 }
 
 DF_BATCH_REG_TEST("df reg base check with non default params") {
@@ -415,6 +616,192 @@ DF_BATCH_REG_TEST("df reg base check with non default params") {
     const auto train_result = this->train_base_checks(desc, data, this->get_homogen_table_id());
     const auto model = train_result.get_model();
     this->infer_base_checks(desc, data_test, this->get_homogen_table_id(), model, checker_list);
+}
+
+DF_BATCH_REG_TEST("df reg oob r2 for constant responses") {
+    SKIP_IF(this->is_gpu()); // the GPU kernel does not compute the OOB R2
+    SKIP_IF(this->not_available_on_device());
+    SKIP_IF(this->not_float64_friendly());
+
+    constexpr std::int64_t row_count = 10;
+    constexpr std::int64_t column_count = 3;
+
+    // two features and a constant response
+    static const float train_arr[] = { 0.1f,  0.25f, 2.f,   0.15f, 0.35f, 2.f,   0.25f, 0.55f,
+                                       2.f,   0.3f,  0.65f, 2.f,   0.4f,  0.85f, 2.f,   0.45f,
+                                       0.95f, 2.f,   0.55f, 1.15f, 2.f,   0.6f,  1.25f, 2.f,
+                                       0.7f,  1.45f, 2.f,   0.8f,  1.65f, 2.f };
+
+    const te::dataframe data{ array<float>::wrap(train_arr, row_count * column_count),
+                              row_count,
+                              column_count };
+
+    auto desc = this->get_default_descriptor();
+
+    desc.set_error_metric_mode(error_metric_mode::out_of_bag_error_r2);
+
+    const auto train_result = this->train_base_checks(desc, data, this->get_homogen_table_id());
+
+    REQUIRE(train_result.get_oob_err_r2().has_data());
+    const double oob_r2 = dal::row_accessor<const double>(train_result.get_oob_err_r2()).pull()[0];
+    // every tree predicts the constant exactly, so scikit-learn's r2_score convention gives 1
+    REQUIRE(oob_r2 == 1.0);
+}
+
+DF_BATCH_REG_TEST("df reg oob r2 for constant responses with rows left unpredicted") {
+    SKIP_IF(this->is_gpu()); // the GPU kernel does not compute the OOB R2
+    SKIP_IF(this->not_available_on_device());
+    SKIP_IF(this->not_float64_friendly());
+
+    constexpr std::int64_t row_count = 10;
+    constexpr std::int64_t column_count = 3;
+
+    // 0.1 is not representable, so a two-pass mean would make the denominator a tiny nonzero number
+    static const float train_arr[] = { 0.1f,  0.25f, 0.1f,  0.15f, 0.35f, 0.1f,  0.25f, 0.55f,
+                                       0.1f,  0.3f,  0.65f, 0.1f,  0.4f,  0.85f, 0.1f,  0.45f,
+                                       0.95f, 0.1f,  0.55f, 1.15f, 0.1f,  0.6f,  1.25f, 0.1f,
+                                       0.7f,  1.45f, 0.1f,  0.8f,  1.65f, 0.1f };
+
+    const te::dataframe data{ array<float>::wrap(train_arr, row_count * column_count),
+                              row_count,
+                              column_count };
+
+    auto desc = this->get_default_descriptor();
+
+    // one tree leaves its in-bag rows without an OOB prediction, so they count as predicting 0
+    desc.set_tree_count(1);
+    desc.set_error_metric_mode(error_metric_mode::out_of_bag_error_r2 |
+                               error_metric_mode::out_of_bag_error_per_observation);
+
+    const auto train_result = this->train_base_checks(desc, data, this->get_homogen_table_id());
+
+    const auto per_obs =
+        dal::row_accessor<const double>(train_result.get_oob_err_per_observation()).pull();
+    std::int64_t unpredicted = 0;
+    for (std::int64_t i = 0; i < row_count; ++i) {
+        unpredicted += per_obs[i] == -1;
+    }
+    REQUIRE(unpredicted > 0);
+
+    const double oob_r2 = dal::row_accessor<const double>(train_result.get_oob_err_r2()).pull()[0];
+    // a nonzero error over a zero denominator is 0 in scikit-learn's r2_score convention
+    REQUIRE(oob_r2 == 0.0);
+}
+
+DF_BATCH_REG_TEST("df reg oob r2 without oob rows scores zero predictions") {
+    SKIP_IF(this->is_gpu()); // the GPU kernel does not compute the OOB R2
+    SKIP_IF(this->not_available_on_device());
+    SKIP_IF(this->not_float64_friendly());
+
+    constexpr std::int64_t row_count = 6;
+    constexpr std::int64_t column_count = 2;
+
+    static const float train_arr[] = { 0.1f, 1.f, 0.2f, 3.f, 0.3f, 2.f,
+                                       0.4f, 5.f, 0.5f, 4.f, 0.6f, 6.f };
+
+    const te::dataframe data{ array<float>::wrap(train_arr, row_count * column_count),
+                              row_count,
+                              column_count };
+
+    auto desc = this->get_default_descriptor();
+
+    // without bootstrap every tree trains on all rows, so no row is out of bag
+    desc.set_bootstrap(false);
+    desc.set_error_metric_mode(error_metric_mode::out_of_bag_error_r2);
+
+    const auto train_result = this->train_base_checks(desc, data, this->get_homogen_table_id());
+
+    REQUIRE(train_result.get_oob_err_r2().has_data());
+    const double oob_r2 = dal::row_accessor<const double>(train_result.get_oob_err_r2()).pull()[0];
+    // as scikit-learn's r2_score(y, oob_prediction_), with a zero prediction for every row: 1 - 91 / 17.5
+    using Float = std::tuple_element_t<0, TestType>;
+    const double tolerance = std::is_same_v<Float, float> ? 1e-5 : 1e-12;
+    REQUIRE(std::abs(oob_r2 - (-4.2)) < tolerance);
+}
+
+DF_BATCH_REG_TEST("df reg oob r2 is nan for a single row") {
+    SKIP_IF(this->is_gpu()); // the GPU kernel does not compute the OOB R2
+    SKIP_IF(this->not_available_on_device());
+    SKIP_IF(this->not_float64_friendly());
+
+    constexpr std::int64_t row_count = 1;
+    constexpr std::int64_t column_count = 2;
+
+    static const float train_arr[] = { 0.1f, 1.f };
+
+    const te::dataframe data{ array<float>::wrap(train_arr, row_count * column_count),
+                              row_count,
+                              column_count };
+
+    auto desc = this->get_default_descriptor();
+
+    desc.set_tree_count(1);
+    desc.set_error_metric_mode(error_metric_mode::out_of_bag_error_r2);
+
+    const auto train_result = this->train_base_checks(desc, data, this->get_homogen_table_id());
+
+    REQUIRE(train_result.get_oob_err_r2().has_data());
+    const double oob_r2 = dal::row_accessor<const double>(train_result.get_oob_err_r2()).pull()[0];
+    // scikit-learn's r2_score is undefined for fewer than two samples
+    REQUIRE(std::isnan(oob_r2));
+}
+
+DF_BATCH_REG_TEST("df reg oob r2 counts rows without oob predictions") {
+    SKIP_IF(this->is_gpu()); // the GPU kernel does not compute the OOB R2
+    SKIP_IF(this->not_available_on_device());
+    SKIP_IF(this->not_float64_friendly());
+
+    constexpr std::int64_t row_count = 10;
+    constexpr std::int64_t column_count = 3;
+
+    static const float train_arr[] = { 0.1f,  0.25f, 1.f,   0.15f, 0.35f, 3.f,   0.25f, 0.55f,
+                                       2.f,   0.3f,  0.65f, 5.f,   0.4f,  0.85f, 4.f,   0.45f,
+                                       0.95f, 6.f,   0.55f, 1.15f, 5.f,   0.6f,  1.25f, 7.f,
+                                       0.7f,  1.45f, 9.f,   0.8f,  1.65f, 8.f };
+
+    const te::dataframe data{ array<float>::wrap(train_arr, row_count * column_count),
+                              row_count,
+                              column_count };
+
+    auto desc = this->get_default_descriptor();
+
+    // two trees leave some rows out of the OOB set of every tree
+    desc.set_tree_count(2);
+    desc.set_error_metric_mode(error_metric_mode::out_of_bag_error_r2 |
+                               error_metric_mode::out_of_bag_error_per_observation |
+                               error_metric_mode::out_of_bag_error_prediction);
+
+    const auto train_result = this->train_base_checks(desc, data, this->get_homogen_table_id());
+
+    const auto per_obs =
+        dal::row_accessor<const double>(train_result.get_oob_err_per_observation()).pull();
+    const auto pred = dal::row_accessor<const double>(train_result.get_oob_err_prediction()).pull();
+    const double oob_r2 = dal::row_accessor<const double>(train_result.get_oob_err_r2()).pull()[0];
+
+    // scikit-learn's oob_score_ is r2_score(y, oob_prediction_) over all rows, a row without OOB predictions predicting 0
+    double y_mean = 0;
+    for (std::int64_t i = 0; i < row_count; ++i) {
+        y_mean += train_arr[i * column_count + 2];
+    }
+    y_mean /= row_count;
+    double numerator = 0;
+    double denominator = 0;
+    std::int64_t unpredicted = 0;
+    for (std::int64_t i = 0; i < row_count; ++i) {
+        const double y = train_arr[i * column_count + 2];
+        unpredicted += per_obs[i] == -1;
+        if (per_obs[i] == -1) {
+            REQUIRE(pred[i] == 0);
+        }
+        numerator += (y - pred[i]) * (y - pred[i]);
+        denominator += (y - y_mean) * (y - y_mean);
+    }
+    REQUIRE(unpredicted > 0);
+    REQUIRE(unpredicted < row_count);
+    // the kernel accumulates in the training precision
+    using Float = std::tuple_element_t<0, TestType>;
+    const double tolerance = std::is_same_v<Float, float> ? 1e-5 : 1e-12;
+    REQUIRE(std::abs(oob_r2 - (1 - numerator / denominator)) < tolerance);
 }
 
 DF_BATCH_REG_TEST_NIGHTLY_EXT("df reg default flow") {

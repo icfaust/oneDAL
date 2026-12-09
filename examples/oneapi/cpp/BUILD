@@ -1,13 +1,26 @@
-load("@onedal//dev/bazel:dal.bzl",
-    "dal_module",
-    "dal_example_suite",
+load(
+    "@onedal//dev/bazel:dal.bzl",
     "dal_algo_example_suite",
+    "dal_example_suite",
+    "dal_module",
+)
+
+filegroup(
+    name = "release_files",
+    visibility = ["//visibility:public"],
+    srcs = glob([
+        "CMakeLists.txt",
+        "target_excludes.cmake",
+        "source/**/CMakeLists.txt",
+        "source/**/*.cpp",
+        "source/**/*.hpp",
+    ]),
 )
 
 dal_module(
     name = "example_util",
     hdrs = glob(["source/example_util/*.hpp"]),
-    includes = [ "source" ],
+    includes = ["source"],
 )
 
 _TEST_DEPS = [
@@ -20,7 +33,7 @@ _DATA_DEPS = [
 
 dal_example_suite(
     name = "graph",
-    compile_as = [ "c++" ],
+    compile_as = ["c++"],
     srcs = glob(["source/graph/*.cpp"]),
     dal_deps = [
         "@onedal//cpp/oneapi/dal/graph",
@@ -31,7 +44,7 @@ dal_example_suite(
 
 dal_example_suite(
     name = "table",
-    compile_as = [ "c++" ],
+    compile_as = ["c++"],
     srcs = glob(["source/table/*.cpp"]),
     dal_deps = [
         "@onedal//cpp/oneapi/dal/table",
@@ -42,7 +55,7 @@ dal_example_suite(
 
 dal_example_suite(
     name = "kmeans_init",
-    compile_as = [ "c++" ],
+    compile_as = ["c++"],
     srcs = glob(["source/kmeans_init/*.cpp"]),
     dal_deps = [
         "@onedal//cpp/oneapi/dal/algo:kmeans",
@@ -54,7 +67,7 @@ dal_example_suite(
 
 dal_example_suite(
     name = "misc",
-    compile_as = [ "c++" ],
+    compile_as = ["c++"],
     srcs = glob(["source/misc/*.cpp"]),
     dal_deps = [
         "@onedal//cpp/oneapi/dal:io",
@@ -65,7 +78,7 @@ dal_example_suite(
 
 dal_example_suite(
     name = "jaccard",
-    compile_as = [ "c++" ],
+    compile_as = ["c++"],
     srcs = glob(["source/jaccard/*.cpp"]),
     dal_deps = [
         "@onedal//cpp/oneapi/dal/algo:jaccard",
@@ -85,6 +98,7 @@ dal_algo_example_suite(
         "covariance",
         "dbscan",
         "decision_forest",
+        "hdbscan",
         "kmeans",
         "knn",
         "linear_kernel",
@@ -100,7 +114,7 @@ dal_algo_example_suite(
         "svm",
         "triangle_counting",
     ],
-    compile_as = [ "c++" ],
+    compile_as = ["c++"],
     data = _DATA_DEPS,
     extra_deps = _TEST_DEPS,
 )

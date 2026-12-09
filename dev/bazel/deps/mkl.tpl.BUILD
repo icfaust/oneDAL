@@ -16,20 +16,29 @@ cc_library(
 cc_library(
     name = "mkl_static",
     srcs = [
-        # Keep MKL static archives in canonical dependency order.
         # libmkl_intel_ilp64.a references mkl_serv_* symbols from libmkl_core.a.
         "lib/libmkl_intel_ilp64.a",
         "lib/libmkl_core.a",
         "lib/libmkl_tbb_thread.a",
     ],
+    # The linkopts name the archives, and oneDAL's link rules pass only additional_inputs
+    # on to a dependent link (`_unpack_linking_contexts` in cc/common.bzl).
+    additional_linker_inputs = [
+        "lib/libmkl_core.a",
+        "lib/libmkl_intel_ilp64.a",
+        "lib/libmkl_tbb_thread.a",
+    ],
     linkopts = [
-        # The source libraries have circular symbol dependencies. To successfully build this cc_library,
-        # oneMKL requires wrapping the libraries with -Wl,--start-group and -Wl,--end-group.
+        # The archives are mutually recursive. `$(location)` keeps them execroot-relative,
+        # so the link action does not depend on the output base and stays cacheable.
         "-Wl,--start-group",
-        "%{repo_root}/lib/libmkl_core.a",
-        "%{repo_root}/lib/libmkl_intel_ilp64.a",
-        "%{repo_root}/lib/libmkl_tbb_thread.a",
+        "$(location lib/libmkl_core.a)",
+        "$(location lib/libmkl_intel_ilp64.a)",
+        "$(location lib/libmkl_tbb_thread.a)",
         "-Wl,--end-group",
+        # The TBB threading layer needs libstdc++. Named by file because clang
+        # rewrites -lstdc++ to -lc++ under -stdlib=libc++.
+        "-l:libstdc++.so.6",
         "-lpthread",
         "-lm",
         "-ldl",
@@ -54,31 +63,50 @@ cc_library(
     ]
 )
 
+# A target of its own so that, under --as-needed, it follows the SYCL domains that call
+# into it on the link line (Bazel puts dependents first), as Make orders them.
+cc_library(
+    name = "mkl_classic_dynamic",
+    srcs = glob([
+        "lib/libmkl_core.so*",
+        "lib/libmkl_intel_lp64.so*",
+        "lib/libmkl_gnu_thread.so*",
+    ]) + glob([
+        # libmkl_core.so dlopens these kernels from its own directory, so they must share its
+        # _solib dir; --as-needed keeps them off DT_NEEDED. The shipped ISA families vary.
+        "lib/libmkl_def.so*",
+        "lib/libmkl_avx*.so*",
+        "lib/libmkl_mc*.so*",
+    ], allow_empty = True),
+    # libmkl_vml_*.so is deliberately not listed. Make's DPC link
+    # (`dpc_link_deps`, dev/make/deps.mkl.mk) never names VML, so a DPC library
+    # that pulls it in gets an extra DT_NEEDED on libmkl_vml_avx10.so.3 (and
+    # libimf through it). The VML libraries still ship in the release through the
+    # `mkl_runtime` filegroup, which globs lib/libmkl*.so*.
+)
+
 cc_library(
     name = "mkl_dpc_utils",
     linkopts = [
         "-fsycl-max-parallel-link-jobs=16",
     ],
     srcs = glob([
-        "lib/libmkl_core.so*",
-        "lib/libmkl_intel_lp64.so*",
-        "lib/libmkl_gnu_thread.so*",
         "lib/libmkl_sycl_blas.so*",
         "lib/libmkl_sycl_lapack.so*",
         "lib/libmkl_sycl_sparse.so*",
         "lib/libmkl_sycl_rng.so*",
     ]),
     deps = [
+        ":mkl_classic_dynamic",
         "@openmp//:openmp_binary",
     ]
 )
 
 cc_library(
     name = "mkl_dpc",
-    # TODO: add a mechanism to get attr from bazel command(it's not available for now)
+    # TODO: take the parallel link job count from the command line.
     linkopts = [
-        # Currently its hardcoded to 16 to get the best trade-off between linking speedup and resources used.
-        # If the number of processors on machine is below 16 it will be defaulted to `nproc`.
+        # Trades link speedup against resources; capped at `nproc` on smaller machines.
         "-fsycl-max-parallel-link-jobs=16",
     ],
     deps = [
@@ -89,4 +117,11 @@ cc_library(
     defines = [
         "MKL_LP64"
     ],
+)
+
+filegroup(
+    name = "mkl_runtime",
+    srcs = glob([
+        "lib/libmkl*.so*",
+    ], allow_empty = True),
 )
