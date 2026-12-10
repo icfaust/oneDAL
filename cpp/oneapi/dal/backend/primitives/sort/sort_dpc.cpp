@@ -674,7 +674,6 @@ INSTANTIATE_SORT_INDICES(double, std::uint32_t)
 INSTANTIATE_SORT_INDICES(float, std::int32_t)
 INSTANTIATE_SORT_INDICES(double, std::int32_t)
 
-
 INSTANTIATE_SORT(std::int32_t)
 INSTANTIATE_SORT(std::uint32_t)
 INSTANTIATE_SORT(std::int64_t)

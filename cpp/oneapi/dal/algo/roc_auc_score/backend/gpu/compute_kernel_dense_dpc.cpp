@@ -18,14 +18,10 @@
 #include "oneapi/dal/detail/error_messages.hpp"
 #include "oneapi/dal/exceptions.hpp"
 
-#include "oneapi/dal/backend/atomic.hpp"
-#include "oneapi/dal/backend/primitives/element_wise.hpp"
-#include "oneapi/dal/backend/primitives/placement.hpp"
 #include "oneapi/dal/backend/primitives/sort.hpp"
 #include "oneapi/dal/backend/primitives/utils.hpp"
 
 #include "oneapi/dal/detail/profiler.hpp"
-
 
 namespace oneapi::dal::roc_auc_score::backend {
 
@@ -37,113 +33,290 @@ using input_t = compute_input<task::compute>;
 using result_t = compute_result<task::compute>;
 using descriptor_t = detail::descriptor_base<task::compute>;
 
+/// Partial AUC state of a contiguous range of (score, label) pairs sorted by descending score.
+/// The first and last tie groups stay open because they may continue into neighboring ranges.
+/// For a whole array, AUC = (ln * lp + acc + rn * (2 * (lp + mp) + rp)) / (2 * P * N).
+template <typename Float>
+struct auc_summary {
+    Float first_key;
+    Float last_key;
+    std::uint64_t lp; // positives and negatives in the first tie group
+    std::uint64_t ln;
+    std::uint64_t rp; // positives and negatives in the last tie group, unused when single
+    std::uint64_t rn;
+    std::uint64_t mp; // positives and negatives in the closed groups between them
+    std::uint64_t mn;
+    std::uint64_t acc; // sum of n_g * (2 * positives_before_g + p_g) over the closed groups
+    std::uint32_t valid;
+    std::uint32_t single; // the whole range is one tie group
+};
+
+template <typename Float>
+inline std::uint64_t positive_count(const auc_summary<Float>& s) {
+    return s.single ? s.lp : s.lp + s.mp + s.rp;
+}
+
+template <typename Float>
+inline std::uint64_t negative_count(const auc_summary<Float>& s) {
+    return s.single ? s.ln : s.ln + s.mn + s.rn;
+}
+
+template <typename Float>
+inline void add_closed_group(auc_summary<Float>& s,
+                             std::uint64_t positives_before,
+                             std::uint64_t p,
+                             std::uint64_t n) {
+    s.acc += n * (2 * positives_before + p);
+    s.mp += p;
+    s.mn += n;
+}
+
+/// Combines summaries of two adjacent ranges, `a` before `b`. Not commutative.
+template <typename Float>
+inline auc_summary<Float> combine(const auc_summary<Float>& a, const auc_summary<Float>& b) {
+    if (!a.valid) {
+        return b;
+    }
+    if (!b.valid) {
+        return a;
+    }
+    const bool merge = a.last_key == b.first_key;
+    const std::uint64_t pa = positive_count(a);
+    const std::uint64_t ar_p = a.single ? a.lp : a.rp;
+    const std::uint64_t ar_n = a.single ? a.ln : a.rn;
+
+    auc_summary<Float> c = a;
+    c.last_key = b.last_key;
+    if (merge && a.single && b.single) {
+        c.lp += b.lp;
+        c.ln += b.ln;
+        return c;
+    }
+    c.single = 0;
+    if (merge) {
+        // The last group of `a` and the first group of `b` are one tie group.
+        const std::uint64_t p = ar_p + b.lp;
+        const std::uint64_t n = ar_n + b.ln;
+        if (a.single) {
+            c.lp = p;
+            c.ln = n;
+        }
+        else if (b.single) {
+            c.rp = p;
+            c.rn = n;
+        }
+        else {
+            add_closed_group(c, pa - ar_p, p, n);
+        }
+    }
+    else {
+        if (!a.single) {
+            add_closed_group(c, pa - ar_p, ar_p, ar_n);
+        }
+        if (b.single) {
+            c.rp = b.lp;
+            c.rn = b.ln;
+        }
+        else {
+            add_closed_group(c, pa, b.lp, b.ln);
+        }
+    }
+    // Closed groups of `b` counted their positives from the start of `b`.
+    c.acc += b.acc + 2 * pa * b.mn;
+    c.mp += b.mp;
+    c.mn += b.mn;
+    if (!b.single) {
+        c.rp = b.rp;
+        c.rn = b.rn;
+    }
+    return c;
+}
+
+template <typename Float, typename KeyAcc, typename LabelAcc>
+inline auc_summary<Float> summarize_range(const KeyAcc& keys,
+                                          const LabelAcc& labels,
+                                          std::int64_t begin,
+                                          std::int64_t end) {
+    auc_summary<Float> s{};
+    if (begin >= end) {
+        return s;
+    }
+    s.valid = 1;
+    s.single = 1;
+    s.first_key = keys[begin];
+    Float current = s.first_key;
+    std::uint64_t p = 0;
+    std::uint64_t n = 0;
+    for (std::int64_t i = begin; i < end; ++i) {
+        const Float key = keys[i];
+        if (key != current) {
+            if (s.single) {
+                s.lp = p;
+                s.ln = n;
+                s.single = 0;
+            }
+            else {
+                add_closed_group(s, s.lp + s.mp, p, n);
+            }
+            current = key;
+            p = 0;
+            n = 0;
+        }
+        const std::uint64_t label = labels[i];
+        p += label;
+        n += 1 - label;
+    }
+    if (s.single) {
+        s.lp = p;
+        s.ln = n;
+    }
+    else {
+        s.rp = p;
+        s.rn = n;
+    }
+    s.last_key = current;
+    return s;
+}
+
+/// Leaves the in-order combination of `sums[0, size)` in `sums[0]`.
+template <typename Float, typename SumAcc>
+inline void combine_in_order(const sycl::nd_item<1>& item, const SumAcc& sums, std::int64_t size) {
+    const std::int64_t lid = item.get_local_id(0);
+    for (std::int64_t stride = 1; stride < size; stride *= 2) {
+        if (lid % (2 * stride) == 0 && lid + stride < size) {
+            sums[lid] = combine<Float>(sums[lid], sums[lid + stride]);
+        }
+        sycl::group_barrier(item.get_group());
+    }
+}
+
 template <typename Float>
 double compute_roc_auc_score(sycl::queue& queue,
-                        pr::ndarray<Float, 1>& y0, // mutability is required for sorting
-                        pr::ndarray<Float, 1>& y1,
-                        const dal::backend::event_vector& deps = {}) {
+                             const pr::ndarray<Float, 1>& y0,
+                             const pr::ndarray<Float, 1>& y1,
+                             const bk::event_vector& deps = {}) {
+    ONEDAL_PROFILER_TASK(roc_auc_score.compute, queue);
+    using summary_t = auc_summary<Float>;
+    using msg = dal::detail::error_messages;
 
-                    double result = 0;
-                    // Steps:
-                    // 1. sort the y1 data using key value pairs (sort primitive)
-                    // 2. diff the sort data based on y1 using a gather approach (neq comparison to next element array)
-                    // 3. add up y0 instances per y1 rank (custom segmented sum reduction kernel) true and false positive scores via cumsum (placement primitive)
-                    // 4. integrate results for roc_auc_score (custom sum reduction kernel)
-                    
-                    // STEP 1
-                    auto row_count = y1.get_dimension(0);
+    const std::int64_t row_count = y1.get_count();
+    ONEDAL_ASSERT(y0.get_count() == row_count);
 
-                    // Create an arange ndarray before sorting
-                    auto idx = pr::ndarray<std::uint32_t, 1>::empty(queue, {row_count}, sycl::usm::alloc::device);
-                    auto y0_sorted = pr::ndarray<Float, 1>::empty(queue, {row_count}, sycl::usm::alloc::device);
-                    auto fillenv = idx.arange(queue, deps);
+    // The sort is in place and the input arrays may alias read-only user data.
+    auto keys = pr::ndarray<Float, 1>::empty(queue, { row_count }, sycl::usm::alloc::device);
+    auto labels =
+        pr::ndarray<std::uint32_t, 1>::empty(queue, { row_count }, sycl::usm::alloc::device);
+    const Float* y0_ptr = y0.get_data();
+    const Float* y1_ptr = y1.get_data();
+    Float* keys_ptr = keys.get_mutable_data();
+    std::uint32_t* labels_ptr = labels.get_mutable_data();
+    auto prepare_event = queue.submit([&](sycl::handler& h) {
+        h.depends_on(deps);
+        h.parallel_for(bk::make_range_1d(row_count), [=](sycl::id<1> i) {
+            keys_ptr[i] = y1_ptr[i];
+            labels_ptr[i] = static_cast<std::uint32_t>(y0_ptr[i] != Float(0));
+        });
+    });
 
-                    // sort y1 data using key value pairs (sort primitive) to get y0 and y1 in y1 ascending order
-                    // this complicates/inverts some of the logic in calculating roc_auc_score but improves perf
-                    // do not use dpl version due to hardware limitations
-                    pr::radix_sort_indices_inplace<Float>(queue)(y1, idx, {fillenv}).wait_and_throw();
+    auto sort_event =
+        pr::radix_sort_indices_inplace_dpl<Float, std::uint32_t, false>(queue,
+                                                                        keys,
+                                                                        labels,
+                                                                        { prepare_event });
 
-		    // Gather y0 using idx
-                    const std::uint32_t* idx_ptr = idx.get_data();
-		    const Float* y0_ptr = y0.get_data();
-                    Float* y0_sorted_ptr = y0_sorted.get_mutable_data();
-                    queue.parallel_for(sycl::range<1>(row_count), [=](sycl::id<1> i) {
-                        y0_sorted_ptr[i] = y0_ptr[idx_ptr[i]];
-                    }).wait_and_throw();
+    constexpr std::int64_t items_per_work_item = 8;
+    const std::int64_t wg_size = std::min<std::int64_t>(256, bk::device_max_wg_size(queue));
+    const std::int64_t tile_size = wg_size * items_per_work_item;
+    const std::int64_t tile_count = (row_count + tile_size - 1) / tile_size;
+    const std::int64_t compute_units =
+        queue.get_device().get_info<sycl::info::device::max_compute_units>();
+    const std::int64_t group_count =
+        std::max<std::int64_t>(1, std::min<std::int64_t>(tile_count, compute_units));
+    const std::int64_t tiles_per_group = (tile_count + group_count - 1) / group_count;
 
-		    // reassign y0 as its no longer necessary (making consistent with y1 inplace sort convention)
-                    y0 = y0_sorted;
-		    y0_ptr = const_cast<const Float*>(y0_sorted_ptr);
+    auto partials =
+        pr::ndarray<summary_t, 1>::empty(queue, { group_count }, sycl::usm::alloc::device);
+    summary_t* partials_ptr = partials.get_mutable_data();
 
-                    // STEP 2
-                    // done as integer to prevent rank incrementing problems at higher float values
-                    auto [diff, allocenv] = pr::ndarray<std::uint32_t, 1>::ones(queue, {row_count}, sycl::usm::alloc::device);
-
-                    auto base = y0.get_slice(0, row_count - 1);
-                    auto offset = y0.get_slice(1, row_count);
-                    auto diff_offset = diff.get_slice(1, row_count - 1);
-
-                    const auto kernel_neq = [=](const Float a, const Float b) -> std::uint32_t {
-                        return static_cast<std::uint32_t>(a != b);
-                    };
-
-                    element_wise(queue, kernel_neq, base, offset, diff_offset, {allocenv}).wait_and_throw();
-
-                    // does this need to be done as integers to prevent large number spacing issues (probably)
-                    cumulative_sum_1d(queue, diff).wait_and_throw();
-
-                    // STEP 3
-                    // create necessary arrays for doing the integration (tps and fps)
-                    // requires first allocating 2 arrays size of the number of ranks and then
-                    // a custom kernel for finding the total number of elements in that rank
-                    const std::uint32_t* diff_ptr = diff.get_data();
-                    auto total_ranks = diff_ptr[row_count - 1];
-                    auto ps = pr::ndarray<Float, 2>::empty(queue, { total_ranks, 2 }, sycl::usm::alloc::device);
-
-                    // custom kernel to add by group using atomic add, instead of doing it twice, create an interleaved
-                    // tps, fps 2d data array to leverage hardware efficiencies (vector loading) and to reduce atomics
-                    // pressure.
-                    // first extract necessary pointers from the data
-                    Float* ps_ptr = ps.get_mutable_data();
-
-                    // look in array and find rank location in the 2d array, and then select tps or fps based on y0 value
-                    queue.parallel_for(sycl::range<1>(total_ranks), [=](sycl::id<1> i) {
-                        bk::atomic_global_add(ps_ptr + 2*diff_ptr[i] + static_cast<std::uint32_t>(y0_ptr[i]), Float(1));
-                    }).wait_and_throw();
-
-                    auto tps = pr::ndarray<Float, 1>::empty(queue, { total_ranks}, sycl::usm::alloc::device);
-                    auto fps = pr::ndarray<Float, 1>::empty(queue, { total_ranks}, sycl::usm::alloc::device);
-                    Float* tps_ptr = tps.get_mutable_data();
-                    Float* fps_ptr = fps.get_mutable_data();
-
-                    // extract fps and tps into separate arrays (keep clean to convince compiler to memcpy)
-                    auto de_interleave_event = queue.parallel_for(sycl::range<1>(total_ranks), [=](sycl::id<1> i) {
-                        fps_ptr[i] = ps_ptr[2*i];
-                        tps_ptr[i] = ps_ptr[2*i + 1];
-                    });
-
-                    // cumulative sum the fps and tps (possibly do this as double?)
-                    auto fps_event = cumulative_sum_1d(queue, fps, {de_interleave_event});
-                    auto tps_event = cumulative_sum_1d(queue, tps, {de_interleave_event});
-
-                    queue.wait_and_throw(); // do this instead to catch both at once
-
-                    const Float tot_pos = tps_ptr[total_ranks - 1];
-                    const Float tot_neg = fps_ptr[total_ranks - 1];
-
-                    // STEP 4
-
-                    // cannot use onedal reduction primitive without performance loss (i.e. two steps instead of one)
-                    // note result is a double to maintain precision.
-                    queue.parallel_for(sycl::range<1>(total_ranks-1), sycl::reduction(&result, sycl::plus<>()), [=](sycl::id<1> i, auto &sum){
-                        sum += (tps_ptr[i + 1] + tps_ptr[i]) * (fps_ptr[i + 1] - fps_ptr[i]);
-                    }).wait_and_throw();
-                    // something is wrong with my math
-                    result += tps_ptr[0] * fps_ptr[0];
-
-                    return double(1) - (double(.5) * result) / (tot_pos * tot_neg); // due to the nature of how the original sort was done
+    // Each work-group summarizes one contiguous run of tiles, so partials stay in sorted order.
+    auto partial_event = queue.submit([&](sycl::handler& h) {
+        h.depends_on(sort_event);
+        sycl::local_accessor<Float, 1> local_keys{ sycl::range<1>(tile_size), h };
+        sycl::local_accessor<std::uint32_t, 1> local_labels{ sycl::range<1>(tile_size), h };
+        sycl::local_accessor<summary_t, 1> local_sums{ sycl::range<1>(wg_size), h };
+        const sycl::nd_range<1> range{ sycl::range<1>(group_count * wg_size),
+                                       sycl::range<1>(wg_size) };
+        h.parallel_for(range, [=](sycl::nd_item<1> item) {
+            const std::int64_t lid = item.get_local_id(0);
+            const std::int64_t gid = item.get_group(0);
+            const std::int64_t first_tile = gid * tiles_per_group;
+            const std::int64_t last_tile = std::min(first_tile + tiles_per_group, tile_count);
+            summary_t carry{};
+            for (std::int64_t t = first_tile; t < last_tile; ++t) {
+                const std::int64_t offset = t * tile_size;
+                const std::int64_t count = std::min(tile_size, row_count - offset);
+                for (std::int64_t j = lid; j < count; j += wg_size) {
+                    local_keys[j] = keys_ptr[offset + j];
+                    local_labels[j] = labels_ptr[offset + j];
                 }
+                sycl::group_barrier(item.get_group());
 
+                const std::int64_t begin = std::min(lid * items_per_work_item, count);
+                const std::int64_t end = std::min(begin + items_per_work_item, count);
+                local_sums[lid] = summarize_range<Float>(local_keys, local_labels, begin, end);
+                sycl::group_barrier(item.get_group());
+
+                combine_in_order<Float>(item, local_sums, wg_size);
+                if (lid == 0) {
+                    carry = combine<Float>(carry, local_sums[0]);
+                }
+                sycl::group_barrier(item.get_group());
+            }
+            if (lid == 0) {
+                partials_ptr[gid] = carry;
+            }
+        });
+    });
+
+    auto total = pr::ndarray<summary_t, 1>::empty(queue, { 1 }, sycl::usm::alloc::device);
+    summary_t* total_ptr = total.get_mutable_data();
+    auto total_event = queue.submit([&](sycl::handler& h) {
+        h.depends_on(partial_event);
+        sycl::local_accessor<summary_t, 1> local_sums{ sycl::range<1>(wg_size), h };
+        const sycl::nd_range<1> range{ sycl::range<1>(wg_size), sycl::range<1>(wg_size) };
+        h.parallel_for(range, [=](sycl::nd_item<1> item) {
+            const std::int64_t lid = item.get_local_id(0);
+            const std::int64_t per_item = (group_count + wg_size - 1) / wg_size;
+            const std::int64_t begin = std::min(lid * per_item, group_count);
+            const std::int64_t end = std::min(begin + per_item, group_count);
+            summary_t s{};
+            for (std::int64_t i = begin; i < end; ++i) {
+                s = combine<Float>(s, partials_ptr[i]);
+            }
+            local_sums[lid] = s;
+            sycl::group_barrier(item.get_group());
+            combine_in_order<Float>(item, local_sums, wg_size);
+            if (lid == 0) {
+                total_ptr[0] = local_sums[0];
+            }
+        });
+    });
+
+    summary_t s;
+    queue.memcpy(&s, total_ptr, sizeof(summary_t), total_event).wait_and_throw();
+
+    const std::uint64_t positives = positive_count(s);
+    const std::uint64_t negatives = negative_count(s);
+    if (positives == 0 || negatives == 0) {
+        throw domain_error(msg::input_responses_contain_only_one_unique_value_expect_two());
+    }
+    std::uint64_t doubled_area = s.ln * s.lp + s.acc;
+    if (!s.single) {
+        doubled_area += s.rn * (2 * (s.lp + s.mp) + s.rp);
+    }
+    return static_cast<double>(doubled_area) /
+           (2.0 * static_cast<double>(positives) * static_cast<double>(negatives));
+}
 
 template <typename Float>
 struct compute_kernel_gpu<Float, method::dense, task::compute> {
@@ -151,12 +324,10 @@ struct compute_kernel_gpu<Float, method::dense, task::compute> {
                         const descriptor_t& desc,
                         const input_t& input) const {
         auto& queue = ctx.get_queue();
-        const auto y0_table = input.get_y0();
-        const auto y1_table = input.get_y1();
-
-        auto y0 = pr::table2ndarray_1d<Float>(queue, y0_table, sycl::usm::alloc::device);
-        auto y1 = pr::table2ndarray_1d<Float>(queue, y1_table, sycl::usm::alloc::device);
-
+        const auto y0 =
+            pr::table2ndarray_1d<Float>(queue, input.get_y0(), sycl::usm::alloc::device);
+        const auto y1 =
+            pr::table2ndarray_1d<Float>(queue, input.get_y1(), sycl::usm::alloc::device);
         return result_t{}.set_score(compute_roc_auc_score(queue, y0, y1));
     }
 
@@ -167,10 +338,8 @@ struct compute_kernel_gpu<Float, method::dense, task::compute> {
                     const table& y1_table,
                     double& res) {
         auto& queue = ctx.get_queue();
-
-        auto y0 = pr::table2ndarray_1d<Float>(queue, y0_table, sycl::usm::alloc::device);
-        auto y1 = pr::table2ndarray_1d<Float>(queue, y1_table, sycl::usm::alloc::device);
-
+        const auto y0 = pr::table2ndarray_1d<Float>(queue, y0_table, sycl::usm::alloc::device);
+        const auto y1 = pr::table2ndarray_1d<Float>(queue, y1_table, sycl::usm::alloc::device);
         res = compute_roc_auc_score(queue, y0, y1);
     }
 #endif

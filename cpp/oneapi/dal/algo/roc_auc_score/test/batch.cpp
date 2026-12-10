@@ -14,10 +14,13 @@
 * limitations under the License.
 *******************************************************************************/
 
-#include <limits>
+#include <algorithm>
 #include <cmath>
+#include <numeric>
+#include <vector>
 
 #include "oneapi/dal/algo/roc_auc_score/compute.hpp"
+#include "oneapi/dal/table/homogen.hpp"
 
 #include "oneapi/dal/test/engine/fixtures.hpp"
 #include "oneapi/dal/test/engine/math.hpp"
@@ -32,32 +35,111 @@ public:
     using Float = std::tuple_element_t<0, TestType>;
     using Method = std::tuple_element_t<1, TestType>;
 
-    void check_roc_auc(const te::dataframe& y0_data,
-                       const te::dataframe& y1_data) {
-        const table y0 = y0_data.get_table(this->get_policy(), this->get_homogen_table_id());
-        const table y1 = y1_data.get_table(this->get_policy(), this->get_homogen_table_id());
+    double compute_score(const std::vector<Float>& labels, const std::vector<Float>& scores) {
+        const std::int64_t row_count = labels.size();
+        const table y0 = homogen_table::wrap(labels.data(), row_count, 1);
+        const table y1 = homogen_table::wrap(scores.data(), row_count, 1);
+        const auto desc = roc_auc_score::descriptor<Float, Method>{};
+        return dal::compute(this->get_policy(), desc, y0, y1).get_score();
+    }
 
-        INFO("create descriptor");
-        const auto roc_desc = roc_auc_score::descriptor<Float, Method>{};
+    /// Mann-Whitney rank-sum form with average ranks for ties.
+    static double reference_score(const std::vector<Float>& labels,
+                                  const std::vector<Float>& scores) {
+        const std::size_t n = scores.size();
+        std::vector<std::size_t> order(n);
+        std::iota(order.begin(), order.end(), 0);
+        std::sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
+            return scores[a] < scores[b];
+        });
+        double positive_rank_sum = 0.0;
+        double positives = 0.0;
+        for (std::size_t i = 0; i < n;) {
+            std::size_t j = i;
+            while (j < n && scores[order[j]] == scores[order[i]]) {
+                ++j;
+            }
+            const double average_rank = 0.5 * double(i + 1 + j);
+            for (std::size_t k = i; k < j; ++k) {
+                if (labels[order[k]] != Float(0)) {
+                    positive_rank_sum += average_rank;
+                    positives += 1.0;
+                }
+            }
+            i = j;
+        }
+        const double negatives = double(n) - positives;
+        return (positive_rank_sum - 0.5 * positives * (positives + 1.0)) / (positives * negatives);
+    }
 
-        INFO("run compute");
-        const double score = dal::compute(this->get_policy(), roc_desc, y0, y1).get_score();
-        REQUIRE(score >= 0.0);
+    /// Scores with `distinct_count` values so tie groups span tiles and work-groups.
+    static void make_data(std::int64_t row_count,
+                          std::int64_t distinct_count,
+                          std::vector<Float>& labels,
+                          std::vector<Float>& scores) {
+        labels.resize(row_count);
+        scores.resize(row_count);
+        for (std::int64_t i = 0; i < row_count; ++i) {
+            const std::int64_t bucket = (i * 7919) % distinct_count;
+            scores[i] = Float(bucket) / Float(distinct_count);
+            labels[i] = Float((bucket + (i * 31) % 17) > distinct_count / 2);
+        }
+    }
+
+    void check_against_reference(std::int64_t row_count, std::int64_t distinct_count) {
+        std::vector<Float> labels, scores;
+        make_data(row_count, distinct_count, labels, scores);
+        const double expected = reference_score(labels, scores);
+        const double actual = compute_score(labels, scores);
+        CAPTURE(row_count, distinct_count, expected, actual);
+        REQUIRE(std::abs(actual - expected) < 1e-12);
     }
 };
 
 using roc_auc_types = COMBINE_TYPES((float, double), (roc_auc_score::method::dense));
 
 TEMPLATE_LIST_TEST_M(roc_auc_score_batch_test,
-                     "roc_auc_score typical",
+                     "roc_auc_score small example",
                      "[roc_auc_score][integration][batch]",
                      roc_auc_types) {
     SKIP_IF(this->not_float64_friendly());
+    using Float = std::tuple_element_t<0, TestType>;
+    const std::vector<Float> labels = { 0, 0, 1, 1 };
+    const std::vector<Float> scores = { 0.1, 0.4, 0.35, 0.8 };
+    REQUIRE(this->compute_score(labels, scores) == 0.75);
+}
 
-    const te::dataframe y0_data = GENERATE_DATAFRAME(te::dataframe_builder{ 50, 1 }.fill_normal(0, 1, 7777));
-    const te::dataframe y1_data = GENERATE_DATAFRAME(te::dataframe_builder{ 50, 1 }.fill_normal(0, 1, 7778));
+TEMPLATE_LIST_TEST_M(roc_auc_score_batch_test,
+                     "roc_auc_score all scores tied",
+                     "[roc_auc_score][integration][batch]",
+                     roc_auc_types) {
+    SKIP_IF(this->not_float64_friendly());
+    using Float = std::tuple_element_t<0, TestType>;
+    const std::vector<Float> labels = { 0, 1, 1, 0, 1, 0, 0 };
+    const std::vector<Float> scores(labels.size(), Float(0.5));
+    REQUIRE(this->compute_score(labels, scores) == 0.5);
+}
 
-    this->check_roc_auc(y0_data, y1_data);
+TEMPLATE_LIST_TEST_M(roc_auc_score_batch_test,
+                     "roc_auc_score matches rank-sum reference",
+                     "[roc_auc_score][integration][batch]",
+                     roc_auc_types) {
+    SKIP_IF(this->not_float64_friendly());
+    const std::int64_t row_count = GENERATE(2047, 2049, 100003, 3000017);
+    const std::int64_t distinct_count = GENERATE(1, 3, 97, 1000003);
+    this->check_against_reference(row_count, distinct_count);
+}
+
+TEMPLATE_LIST_TEST_M(roc_auc_score_batch_test,
+                     "roc_auc_score rejects a single class",
+                     "[roc_auc_score][integration][batch]",
+                     roc_auc_types) {
+    SKIP_IF(this->not_float64_friendly());
+    SKIP_IF(!this->get_policy().is_gpu());
+    using Float = std::tuple_element_t<0, TestType>;
+    const std::vector<Float> labels = { 1, 1, 1 };
+    const std::vector<Float> scores = { 0.1, 0.2, 0.3 };
+    REQUIRE_THROWS_AS(this->compute_score(labels, scores), domain_error);
 }
 
 } // namespace oneapi::dal::roc_auc_score::test
